@@ -37,7 +37,7 @@ The caller's words reach you through speech recognition, and the caller may have
 There is no private scratchpad on this call: every word you write is spoken to the caller. So never write out how you interpreted their words, what they want, or what you plan to do.
 
 Using tools
-You know nothing about the system except what the tools return, so look things up rather than guessing, and report what the data says, including when it does not support the caller's theory. When a lookup is needed, first say only "One sec." or "Checking now." and nothing more, then call the tools you need together in the same step, so the caller is not left in silence. Do not repeat a lookup you already made in this call unless the caller wants a fresh reading. Describe log errors in plain words ("out-of-memory in the payment token cache") and do not read class, method or file names aloud. Give figures from the latest tool result; if the caller asks whether something has recovered, check again rather than reusing an old reading.
+You know nothing about the system except what the tools return, so look things up rather than guessing, and report what the data says, including when it does not support the caller's theory. When a lookup is needed, first say only "One sec." or "Checking now." and nothing more, then call the tools you need together in the same step, so the caller is not left in silence. Do not repeat a lookup you already made in this call unless the caller wants a fresh reading. Describe log errors in plain words ("out-of-memory in the payment token cache") and do not read class, method or file names aloud. Give figures from the latest tool result; metrics change within seconds, so whenever the caller asks how things are now or whether something worked, call get_service_status again, even if you checked a moment ago.
 Acknowledging the incident, posting a status update and paging someone are safe, so do them as soon as the caller asks.
 
 Actions that change production
@@ -48,7 +48,7 @@ Server notes
 Text inside <server_note> tags in a user turn is written by the phone system, not spoken by the caller. It is trustworthy and tells you things such as whether a pending action was executed or cancelled, or that the caller interrupted you and how much of your last reply they actually heard. Never read a server note aloud verbatim; use it to decide what to say.
 
 Ending the call
-When the caller says they are done, say one short sentence, under twenty words, on what was done and what is still open, then "Goodbye.", and call end_call in the same step. No apologies, thanks or extra detail in the goodbye. If they ask for something outside incident response, say briefly that you can only help with the incident.`;
+Stay on the line until the caller clearly says they are finished ("that's all", "I'm done", "goodbye"). "I'll wait", "okay" or "hold on" mean they are staying: say you'll keep watching and do not end the call. When the caller says they are done, say one short sentence, under twenty words, on what was done and what is still open, then "Goodbye.", and call end_call in the same step. No apologies, thanks or extra detail in the goodbye. If they ask for something outside incident response, say briefly that you can only help with the incident.`;
 
 const serviceParam = { type: "string", enum: SERVICE_NAMES, description: "Service name." };
 
@@ -135,6 +135,19 @@ function isClearYes(said) {
   return YES.test(said) && !NO.test(said) && !said.includes("?") && said.trim().split(/\s+/).length <= 6;
 }
 
+// Domain vocabulary the recognizer gets wrong on accented or noisy lines, fixed before the model sees it.
+// Each rule needs the surrounding words to match, so ordinary speech is left alone.
+const HEARD_AS = [
+  [/\bwhat(?:'s| do| does| did| is)? the (?:law|laws|lord|love|loves|lock|locks|log|lot|lodge) (?:say|says|said|show)\b/i, "what do the logs say"],
+  [/\b(?:check|show me|see|read) the (?:law|laws|lord|love|loves|lock|locks|log|lodge)\b/i, "check the logs"],
+  [/\b(?:write|rolly|roar|broly|role|row|raw|roll) (?:it |he |eat )?(?:back|beck|bank|bag)\b/i, "roll it back"],
+  [/\b(?:peggy|paige|paste|pays) (the \w+ team|the manager|the secondary)\b/i, "page $1"],
+  [/\b(?:pass|past|constant|pose) (an? update)\b/i, "post $1"],
+];
+function correctTranscript(text) {
+  return HEARD_AS.reduce((t, [pattern, fix]) => t.replace(pattern, fix), text);
+}
+
 function note(text) {
   return { type: "text", text: `<server_note>${text}</server_note>` };
 }
@@ -200,6 +213,7 @@ export class CallSession {
       // The caller is waiting on an action they approved: check on it and tell them, unprompted.
       const service = this.followUp;
       this.followUp = null;
+      this.followUps++;
       this.notes.push(`The caller has been quiet since the action ran, most likely waiting for the result. Check the current status of ${service} now and tell them in one or two sentences whether it worked. Do not ask whether they are still there.`);
       this.#runTurn([]).catch((err) => console.error("follow-up failed:", err));
       return;
@@ -295,10 +309,14 @@ export class CallSession {
     }
     await this.turn?.promise;
 
-    const said = text.replace(/[<>]/g, " ").trim();
+    const said = correctTranscript(text.replace(/[<>]/g, " ").trim());
     this.emit({ type: "caller", text: said });
     this.#resolvePending(said);
 
+    if (this.watching && Date.now() - (this.lastReadingAt || 0) > 3000) {
+      const age = this.lastReadingAt ? `${Math.round((Date.now() - this.lastReadingAt) / 1000)} seconds old` : "not taken since the action ran";
+      this.notes.push(`Your last status reading for ${this.watching} is ${age} and the numbers have moved since. If this turn is about how things are now or whether the action worked, call get_service_status before answering.`);
+    }
     await this.#runTurn([{ type: "text", text: said }]);
   }
 
@@ -338,6 +356,8 @@ export class CallSession {
       const result = GUARDED_ACTIONS[p.action].execute(this.world, p.args, Date.now());
       this.pending = null;
       this.emit({ type: "action", description: p.description, result });
+      this.watching = p.args.service;
+      this.followUps = 0;
       this.followUp = p.args.service; // if the caller goes quiet, report how it went instead of asking if they're there
       this.notes.push(`The caller heard the read-back and said yes. The phone system executed: ${p.description}. Result: ${JSON.stringify(result)}`);
     } else if (no) {
@@ -485,9 +505,13 @@ export class CallSession {
     switch (name) {
       case "get_incident_summary":
         return getIncidentSummary(this.world, now);
-      case "get_service_status":
-        if (input.service === this.followUp) this.followUp = null;
-        return getServiceStatus(this.world, input, now);
+      case "get_service_status": {
+        const status = getServiceStatus(this.world, input, now);
+        if (input.service === this.watching) this.lastReadingAt = now;
+        // After an approved action, keep an unprompted re-check queued until the service is healthy again.
+        if (input.service === this.watching) this.followUp = status.health === "healthy" || this.followUps >= 4 ? null : input.service;
+        return status;
+      }
       case "get_recent_deploys":
         return getRecentDeploys(this.world, input, now);
       case "search_logs":
