@@ -6,7 +6,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { CallSession, WELCOME_GREETING } from "./agent.js";
-import { snapshot } from "./world.js";
+import { snapshot, callSummary } from "./world.js";
 import { STT_PROFILES, DEFAULT_STT, TEST_SENTENCES, DICTATION_GREETING, DictationSession, saveResult, loadResults } from "./stt.js";
 
 const PORT = Number(process.env.PORT || 8080);
@@ -27,6 +27,7 @@ const OUTBOUND_GREETING =
   "Hi, this is your AI on-call assistant, calling because an incident just opened. Heads up, this call may be transcribed. " +
   "Incident twenty forty-one: checkout API is failing about eighteen percent of requests. " +
   "Want the full briefing, or should I acknowledge it first?";
+const SMS_SUMMARY = (process.env.SMS_SUMMARY || "on") !== "off";
 const mask = (n) => n.slice(0, 3) + "•".repeat(Math.max(0, n.length - 5)) + n.slice(-2);
 const rest = twilio(process.env.TWILIO_API_KEY, process.env.TWILIO_API_SECRET, { accountSid: process.env.TWILIO_ACCOUNT_SID });
 
@@ -266,6 +267,7 @@ fastify.register(async (app) => {
     let channel = PHONE_CHANNEL;
     let ticker = null;
     let dictation = false;
+    let engineer = null; // the allow-listed number on this call, if any
     let promptAt = 0; // for logging how long the caller waits for the first word
     const send = (obj) => {
       if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(obj));
@@ -282,6 +284,7 @@ fastify.register(async (app) => {
         case "setup":
           console.log(`[relay] setup ${msg.callSid} ${msg.direction} from ${msg.from}`);
           channel = msg.customParameters?.viewId || PHONE_CHANNEL;
+          engineer = ONCALL_NUMBERS.find((n) => n === (msg.direction === "outbound-api" ? msg.to : msg.from)) || null;
           if (msg.customParameters?.mode === "dictation") {
             dictation = true;
             session = new DictationSession({
@@ -346,7 +349,20 @@ fastify.register(async (app) => {
       } else if (session) {
         active.delete(session);
         publish(channel, { type: "call_ended", state: snapshot(session.world) });
-        if (channel !== PHONE_CHANNEL) replay.delete(channel);
+        // Text the engineer a recap they can read later. Only to an allow-listed number, and only if they took part.
+        if (SMS_SUMMARY && engineer && session.history.length > 0) {
+          const body = callSummary(session.world);
+          rest.messages
+            .create({ to: engineer, from: process.env.TWILIO_PHONE_NUMBER, body })
+            .then((m) => {
+              console.log(`[sms] summary to ${mask(engineer)} ${m.sid}: ${body}`);
+              publish(channel, { type: "sms", to: mask(engineer), body });
+            })
+            .catch((err) => console.error(`[sms] could not send summary: ${err.message}`))
+            .finally(() => {
+              if (channel !== PHONE_CHANNEL) replay.delete(channel);
+            });
+        } else if (channel !== PHONE_CHANNEL) replay.delete(channel);
       }
       session?.close();
     });

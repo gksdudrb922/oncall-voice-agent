@@ -288,3 +288,39 @@ export function snapshot(world, now = Date.now()) {
     actions: world.actionLog,
   };
 }
+
+// One text message recapping the call. South Korean carriers deliver 140 bytes per segment and do not
+// join longer messages, so this stays plain ASCII and is cut to fit one segment.
+export function callSummary(world, now = Date.now()) {
+  const done = world.actionLog.map((a) => {
+    switch (a.action) {
+      case "rollback":
+        return `rolled back ${a.service} ${a.from}->${a.to}`;
+      case "restart":
+        return `restarted ${a.service}`;
+      case "scale":
+        return `scaled ${a.service} ${a.from}->${a.to}`;
+      case "acknowledge":
+        return "acked";
+      case "status_update":
+        return "update posted";
+      case "escalate":
+        return `paged ${a.to}`;
+      default:
+        return a.action;
+    }
+  });
+  const service = "checkout-api"; // the service this incident is about
+  const svc = getServiceStatus(world, { service }, now);
+  const state = `${service} ${svc.error_rate_percent}% errors (${svc.health})`;
+  const head = `${world.incident.id} call:`;
+  // Production changes first, so they survive if the message has to be shortened.
+  const rank = (t) => (/^(rolled|restarted|scaled)/.test(t) ? 0 : t === "acked" ? 1 : t.startsWith("paged") ? 2 : 3);
+  const actions = [...new Set(done)].sort((a, b) => rank(a) - rank(b));
+  let text = `${head} ${actions.length ? actions.join("; ") : "no changes made"}. Now ${state}.`;
+  while (text.length > 140 && actions.length > 1) {
+    actions.pop(); // drop the least important (latest minor) items until it fits
+    text = `${head} ${actions.join("; ")}; more. Now ${state}.`;
+  }
+  return text.slice(0, 140);
+}

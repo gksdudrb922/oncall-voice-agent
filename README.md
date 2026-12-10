@@ -67,6 +67,7 @@ flowchart LR
 | Voice JavaScript SDK | Calling the agent from a browser tab with a short-lived access token scoped to one TwiML App |
 | Request validation | Every webhook and the WebSocket handshake are checked against `X-Twilio-Signature` |
 | Call status callbacks | Ringing, answered and no-answer states shown on the dashboard |
+| Programmable Messaging | When the call ends, the engineer gets a one-message recap of what was done and the current error rate |
 
 ## Design decisions
 
@@ -134,6 +135,7 @@ Settings (`.env`):
 | `STT_PROFILE` | Speech recognizer. Defaults to `deepgram-nova-3` |
 | `MAX_CALL_SECONDS`, `MAX_CONCURRENT_CALLS`, `MAX_CALLS_PER_DAY`, `MAX_PAGES_PER_DAY`, `PAGE_COOLDOWN_SECONDS` | Spend limits |
 | `SIGNATURE_MODE` | `enforce` (default) or `warn` |
+| `SMS_SUMMARY` | `on` (default) texts the recap to the allow-listed number that was on the call; `off` disables it |
 
 Deployment: `fly.toml` and the `Dockerfile` run the server as a single always-on machine on Fly.io. Call state is kept in memory, so run exactly one instance.
 

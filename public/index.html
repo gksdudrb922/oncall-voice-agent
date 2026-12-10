@@ -302,6 +302,9 @@ function onEvent(e) {
         if (["no-answer", "busy", "failed", "canceled", "completed"].includes(e.status)) { $("pageBtn").disabled = false; if (e.status === "completed") setStatus("Call ended.", ""); paging = null; }
       }
       break;
+    case "sms":
+      addLog(el("div", "evt act", "text sent to " + e.to + " · " + e.body));
+      break;
     case "call_ended":
       render(e.state);
       addLog(el("div", "evt", "call ended"));
