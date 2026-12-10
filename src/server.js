@@ -1,0 +1,380 @@
+import Fastify from "fastify";
+import fastifyFormBody from "@fastify/formbody";
+import fastifyWs from "@fastify/websocket";
+import twilio from "twilio";
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { CallSession, WELCOME_GREETING } from "./agent.js";
+import { snapshot } from "./world.js";
+import { STT_PROFILES, DEFAULT_STT, TEST_SENTENCES, DICTATION_GREETING, DictationSession, saveResult, loadResults } from "./stt.js";
+
+const PORT = Number(process.env.PORT || 8080);
+const DOMAIN = process.env.PUBLIC_DOMAIN;
+const AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN;
+const SIGNATURE_MODE = process.env.SIGNATURE_MODE || "enforce"; // "enforce" | "warn"
+const TTS_VOICE = process.env.TTS_VOICE || "";
+const ACCESS_CODE = process.env.DEMO_ACCESS_CODE || "";
+const MAX_CONCURRENT_CALLS = Number(process.env.MAX_CONCURRENT_CALLS || 2);
+const MAX_CALLS_PER_DAY = Number(process.env.MAX_CALLS_PER_DAY || 60);
+const root = fileURLToPath(new URL("..", import.meta.url));
+// Outbound calls go only to these numbers. There is no way to dial an arbitrary number from the page.
+const ONCALL_NUMBERS = (process.env.ONCALL_NUMBERS || "").split(",").map((n) => n.trim()).filter((n) => /^\+[1-9]\d{7,14}$/.test(n));
+const MAX_PAGES_PER_DAY = Number(process.env.MAX_PAGES_PER_DAY || 20);
+const PAGE_COOLDOWN_SECONDS = Number(process.env.PAGE_COOLDOWN_SECONDS || 60);
+const MAX_CALL_SECONDS = Number(process.env.MAX_CALL_SECONDS || 600);
+const OUTBOUND_GREETING =
+  "Hi, this is your AI on-call assistant, calling because an incident just opened. Heads up, this call may be transcribed. " +
+  "Incident twenty forty-one: checkout API is failing about eighteen percent of requests. " +
+  "Want the full briefing, or should I acknowledge it first?";
+const mask = (n) => n.slice(0, 3) + "•".repeat(Math.max(0, n.length - 5)) + n.slice(-2);
+const rest = twilio(process.env.TWILIO_API_KEY, process.env.TWILIO_API_SECRET, { accountSid: process.env.TWILIO_ACCOUNT_SID });
+
+if (!DOMAIN) {
+  console.error("PUBLIC_DOMAIN is not set (the public hostname Twilio reaches this server on, without a scheme).");
+  process.exit(1);
+}
+
+const HINTS = "give me the briefing, what do the logs say, check the logs, roll it back, did it work, acknowledge, escalate, checkout API, payments gateway, inventory service, rollback, replicas, incident, error rate, deploy";
+
+// Prefix every log line with wall-clock time so gaps in a call can be read off the log.
+for (const level of ["log", "warn", "error"]) {
+  const original = console[level].bind(console);
+  console[level] = (...args) => original(new Date().toISOString().slice(11, 23), ...args);
+}
+
+const fastify = Fastify({ logger: false });
+await fastify.register(fastifyFormBody);
+await fastify.register(fastifyWs);
+
+// Twilio signs every request with the account auth token; reject anything else.
+function signatureOk(req, url, params) {
+  const signature = req.headers["x-twilio-signature"];
+  const ok = Boolean(signature) && twilio.validateRequest(AUTH_TOKEN, signature, url, params);
+  if (!ok) console.warn(`[signature] invalid or missing for ${url} (mode=${SIGNATURE_MODE})`);
+  return ok || SIGNATURE_MODE !== "enforce";
+}
+
+// ---- Spend guards: this line is public, so cap what a stranger can burn. ----
+const active = new Set();
+let day = "";
+let callsToday = 0;
+function admitCall() {
+  const today = new Date().toISOString().slice(0, 10);
+  if (today !== day) {
+    day = today;
+    callsToday = 0;
+  }
+  if (active.size >= MAX_CONCURRENT_CALLS) return "busy";
+  if (callsToday >= MAX_CALLS_PER_DAY) return "daily_limit";
+  callsToday++;
+  return null;
+}
+
+function codeOk(code) {
+  if (!ACCESS_CODE) return true;
+  const a = Buffer.from(String(code || ""));
+  const b = Buffer.from(ACCESS_CODE);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+// ---- Live view: each browser tab watches one channel over server-sent events. ----
+const PHONE_CHANNEL = "phone"; // calls that arrive over the phone number
+const watchers = new Map(); // channel -> Set<reply.raw>
+const replay = new Map(); // channel -> { events, state }: the current call, for tabs that open mid-call
+function publish(channel, event) {
+  if (event.type === "call_started") replay.set(channel, { events: [], state: null });
+  const kept = replay.get(channel);
+  if (kept) {
+    if (event.type === "state") kept.state = event;
+    else if (kept.events.length < 5000) kept.events.push(event);
+  }
+  const subs = watchers.get(channel);
+  if (!subs) return;
+  const line = `data: ${JSON.stringify(event)}\n\n`;
+  for (const res of subs) res.write(line);
+}
+
+fastify.get("/health", async () => ({ ok: true }));
+
+fastify.get("/", async (_req, reply) => {
+  reply.type("text/html").send(await readFile(`${root}public/index.html`));
+});
+
+fastify.get("/stt", async (_req, reply) => {
+  reply.type("text/html").send(await readFile(`${root}public/stt.html`));
+});
+
+fastify.post("/api/stt", async (req, reply) => {
+  if (!codeOk(req.body?.code)) return reply.code(401).send({ error: "Wrong access code." });
+  return { profiles: Object.keys(STT_PROFILES), current: DEFAULT_STT, sentences: TEST_SENTENCES, results: await loadResults() };
+});
+
+fastify.get("/vendor/twilio.min.js", async (_req, reply) => {
+  reply
+    .type("application/javascript")
+    .header("cache-control", "public, max-age=86400")
+    .send(await readFile(`${root}node_modules/@twilio/voice-sdk/dist/twilio.min.js`));
+});
+
+// Short-lived token that lets one browser tab call this app, and nothing else.
+fastify.post("/api/token", async (req, reply) => {
+  if (!codeOk(req.body?.code)) return reply.code(401).send({ error: "Wrong access code." });
+  const viewId = randomBytes(12).toString("hex");
+  const token = new twilio.jwt.AccessToken(process.env.TWILIO_ACCOUNT_SID, process.env.TWILIO_API_KEY, process.env.TWILIO_API_SECRET, {
+    identity: `web-${viewId.slice(0, 8)}`,
+    ttl: 900,
+  });
+  token.addGrant(new twilio.jwt.AccessToken.VoiceGrant({ outgoingApplicationSid: process.env.TWIML_APP_SID, incomingAllow: false }));
+  return { token: token.toJwt(), viewId, phoneNumber: process.env.TWILIO_PHONE_NUMBER };
+});
+
+// "Page the on-call engineer": the agent places the call. Guarded because outbound calls are what toll-fraud abuses.
+let pagesDay = "";
+let pagesToday = 0;
+const lastPaged = new Map(); // number -> ms
+fastify.post("/api/page", async (req, reply) => {
+  if (!ACCESS_CODE || !codeOk(req.body?.code)) return reply.code(401).send({ error: "Wrong access code." });
+  const to = ONCALL_NUMBERS[Number(req.body?.index) || 0];
+  if (!to) return reply.code(503).send({ error: "No on-call number is configured on the server." });
+  const today = new Date().toISOString().slice(0, 10);
+  if (today !== pagesDay) {
+    pagesDay = today;
+    pagesToday = 0;
+  }
+  const wait = PAGE_COOLDOWN_SECONDS - Math.floor((Date.now() - (lastPaged.get(to) || 0)) / 1000);
+  if (wait > 0) return reply.code(429).send({ error: `That number was just called. Try again in ${wait} seconds.` });
+  if (pagesToday >= MAX_PAGES_PER_DAY) return reply.code(429).send({ error: "The outbound call limit for today is used up." });
+  if (active.size >= MAX_CONCURRENT_CALLS) return reply.code(429).send({ error: "All lines are in use. Try again in a few minutes." });
+  pagesToday++;
+  lastPaged.set(to, Date.now());
+  const viewId = randomBytes(12).toString("hex");
+  try {
+    const call = await rest.calls.create({
+      to,
+      from: process.env.TWILIO_PHONE_NUMBER,
+      url: `https://${DOMAIN}/twiml?viewId=${viewId}${STT_PROFILES[req.body?.stt] ? `&stt=${req.body.stt}` : ""}${req.body?.mode === "dictation" ? "&mode=dictation" : ""}`,
+      method: "POST",
+      timeout: 30, // seconds of ringing before giving up
+      timeLimit: MAX_CALL_SECONDS + 30, // hard stop on Twilio's side even if this server dies
+      statusCallback: `https://${DOMAIN}/call-status?viewId=${viewId}`,
+      statusCallbackEvent: ["ringing", "answered", "completed"],
+      statusCallbackMethod: "POST",
+    });
+    console.log(`[page] calling ${mask(to)} as ${call.sid}`);
+    return { viewId, to: mask(to) };
+  } catch (err) {
+    console.error(`[page] could not call ${mask(to)}: ${err.message}`);
+    lastPaged.delete(to);
+    return reply.code(502).send({ error: `Twilio refused the call: ${err.message}` });
+  }
+});
+
+// Progress of an outbound call, relayed to the tab that triggered it.
+fastify.post("/call-status", async (req, reply) => {
+  if (!signatureOk(req, `https://${DOMAIN}${req.url}`, req.body || {})) return reply.code(403).send("Forbidden");
+  const { CallSid, CallStatus, CallDuration } = req.body || {};
+  console.log(`[page] ${CallSid} ${CallStatus}${CallDuration ? ` ${CallDuration}s` : ""}`);
+  if (/^[a-f0-9]{24}$/.test(req.query.viewId || "")) publish(req.query.viewId, { type: "call_status", status: CallStatus });
+  reply.code(204).send();
+});
+
+fastify.get("/api/events", (req, reply) => {
+  const { view, code } = req.query;
+  const channel = view === PHONE_CHANNEL ? PHONE_CHANNEL : /^[a-f0-9]{24}$/.test(view || "") ? view : null;
+  if (!channel || !codeOk(code)) return reply.code(401).send({ error: "Not allowed." });
+  reply.hijack();
+  const res = reply.raw;
+  res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive", "x-accel-buffering": "no" });
+  res.write(": connected\n\n");
+  const kept = replay.get(channel);
+  if (kept) for (const e of kept.state ? [...kept.events, kept.state] : kept.events) res.write(`data: ${JSON.stringify(e)}\n\n`);
+  if (!watchers.has(channel)) watchers.set(channel, new Set());
+  watchers.get(channel).add(res);
+  const ping = setInterval(() => res.write(": ping\n\n"), 20000);
+  req.raw.on("close", () => {
+    clearInterval(ping);
+    watchers.get(channel)?.delete(res);
+    if (watchers.get(channel)?.size === 0) watchers.delete(channel);
+  });
+});
+
+// Voice webhook: hand the call to Conversation Relay.
+fastify.post("/twiml", async (req, reply) => {
+  // Twilio signs the full URL, including the query string an outbound call carries.
+  if (!signatureOk(req, `https://${DOMAIN}${req.url}`, req.body || {})) {
+    return reply.code(403).send("Forbidden");
+  }
+  const response = new twilio.twiml.VoiceResponse();
+  const refused = admitCall();
+  if (refused) {
+    console.log(`[call] ${req.body?.CallSid} refused: ${refused}`);
+    response.say(refused === "busy" ? "All demo lines are in use right now. Please try again in a few minutes." : "This demo line has reached its limit for today. Please try again tomorrow.");
+    response.hangup();
+    return reply.type("text/xml").send(response.toString());
+  }
+  const outbound = req.body?.Direction === "outbound-api";
+  const opt = (name) => req.query?.[name] || req.body?.[name] || "";
+  const stt = STT_PROFILES[opt("stt")] ? opt("stt") : DEFAULT_STT;
+  const dictation = opt("mode") === "dictation";
+  const connect = response.connect({ action: `https://${DOMAIN}/connect-action` });
+  const relay = {
+    url: `wss://${DOMAIN}/ws`,
+    welcomeGreeting: dictation ? DICTATION_GREETING : outbound ? OUTBOUND_GREETING : WELCOME_GREETING,
+    ...STT_PROFILES[stt],
+    language: "en-US",
+    hints: HINTS,
+    ignoreBackchannel: true,
+    interruptSensitivity: "medium",
+    // echoPromptFiltering stays off: it drops caller words that match what the agent just said,
+    // which swallowed the caller's "Yes" right after "Say yes to run it".
+  };
+  if (TTS_VOICE) {
+    relay.ttsProvider = "ElevenLabs";
+    relay.voice = TTS_VOICE;
+  }
+  const relayNoun = connect.conversationRelay(relay);
+  // Browser calls carry the id of the tab that placed them, so that tab can watch the call.
+  relayNoun.parameter({ name: "stt", value: stt });
+  if (dictation) relayNoun.parameter({ name: "mode", value: "dictation" });
+  const wanted = opt("viewId");
+  const viewId = /^[a-f0-9]{24}$/.test(wanted) ? wanted : PHONE_CHANNEL;
+  relayNoun.parameter({ name: "viewId", value: viewId });
+  console.log(`[call] ${req.body?.CallSid} ${outbound ? `to ${mask(req.body?.To || "")}` : `from ${req.body?.From}`} -> Conversation Relay (stt=${stt}${dictation ? ", speech test" : ""})`);
+  reply.type("text/xml").send(response.toString());
+});
+
+// Runs when the Conversation Relay session ends (we sent "end", or it failed).
+fastify.post("/connect-action", async (req, reply) => {
+  if (!signatureOk(req, `https://${DOMAIN}/connect-action`, req.body || {})) {
+    return reply.code(403).send("Forbidden");
+  }
+  const { CallSid, SessionStatus, SessionDuration, HandoffData, ErrorCode, ErrorMessage } = req.body || {};
+  console.log(`[call] ${CallSid} relay session ${SessionStatus} after ${SessionDuration}s`, HandoffData || "", ErrorCode ? `error ${ErrorCode} ${ErrorMessage}` : "");
+  const response = new twilio.twiml.VoiceResponse();
+  response.hangup();
+  reply.type("text/xml").send(response.toString());
+});
+
+fastify.register(async (app) => {
+  app.get("/ws", { websocket: true }, (ws, req) => {
+    if (!signatureOk(req, `wss://${DOMAIN}/ws`, {})) {
+      ws.close(1008, "invalid signature");
+      return;
+    }
+    let session = null;
+    let channel = PHONE_CHANNEL;
+    let ticker = null;
+    let dictation = false;
+    let promptAt = 0; // for logging how long the caller waits for the first word
+    const send = (obj) => {
+      if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(obj));
+    };
+
+    ws.on("message", (data) => {
+      let msg;
+      try {
+        msg = JSON.parse(data);
+      } catch {
+        return;
+      }
+      switch (msg.type) {
+        case "setup":
+          console.log(`[relay] setup ${msg.callSid} ${msg.direction} from ${msg.from}`);
+          channel = msg.customParameters?.viewId || PHONE_CHANNEL;
+          if (msg.customParameters?.mode === "dictation") {
+            dictation = true;
+            session = new DictationSession({
+              callSid: msg.callSid,
+              profile: msg.customParameters.stt,
+              line: msg.direction === "outbound-api" ? "phone" : String(msg.from).startsWith("client:") ? "browser" : "phone",
+              end: (reason) => send({ type: "end", handoffData: JSON.stringify({ reason }) }),
+              emit: (e) => {
+                logEvent(msg.callSid, e);
+                publish(channel, e);
+              },
+            });
+            active.add(session);
+            break;
+          }
+          session = new CallSession({
+            callSid: msg.callSid,
+            from: msg.from,
+            speak: (token, last) => {
+              send({ type: "text", token, last });
+              if (token && promptAt) {
+                console.log(`[${msg.callSid.slice(-6)}] first token after ${Date.now() - promptAt}ms`);
+                promptAt = 0;
+              }
+              if (token) publish(channel, { type: "token", token });
+            },
+            end: (reason) => send({ type: "end", handoffData: JSON.stringify({ reason }) }),
+            emit: (e) => {
+              logEvent(msg.callSid, e);
+              publish(channel, e);
+            },
+          });
+          active.add(session);
+          publish(channel, { type: "call_started", greeting: msg.direction === "outbound-api" ? OUTBOUND_GREETING : WELCOME_GREETING, state: snapshot(session.world) });
+          ticker = setInterval(() => publish(channel, { type: "state", state: snapshot(session.world) }), 1000);
+          break;
+        case "prompt":
+          if (msg.last === false) break; // partial transcript
+          promptAt = Date.now();
+          session?.onPrompt(msg.voicePrompt || "").catch((err) => console.error("[relay] prompt failed", err));
+          break;
+        case "interrupt":
+          session?.onInterrupt(msg.utteranceUntilInterrupt || "");
+          break;
+        case "error":
+          console.error(`[relay] error: ${msg.description}`);
+          break;
+        default:
+          break;
+      }
+    });
+
+    ws.on("close", () => {
+      console.log(`[relay] closed ${session?.callSid ?? ""}`);
+      clearInterval(ticker);
+      if (session && dictation) {
+        active.delete(session);
+        const result = session.result();
+        console.log(`[stt] ${result.profile} on ${result.line}: ${result.wordErrors}/${result.words} word errors, ${result.sentencesExact}/${result.sentences} sentences exact`);
+        if (result.heard.length) saveResult(result).catch((err) => console.error("[stt] could not save", err));
+        publish(channel, { type: "stt_result", result });
+      } else if (session) {
+        active.delete(session);
+        publish(channel, { type: "call_ended", state: snapshot(session.world) });
+        if (channel !== PHONE_CHANNEL) replay.delete(channel);
+      }
+      session?.close();
+    });
+  });
+});
+
+function logEvent(callSid, e) {
+  const id = callSid?.slice(-6);
+  switch (e.type) {
+    case "caller":
+      console.log(`[${id}] caller: ${e.text}`);
+      break;
+    case "agent":
+      console.log(`[${id}] agent${e.interrupted ? " (cut off)" : ""}: ${e.text}`);
+      break;
+    case "tool":
+      console.log(`[${id}] tool ${e.name} ${JSON.stringify(e.input)}`);
+      break;
+    case "interrupt":
+      console.log(`[${id}] interrupted after: "${e.heard}"`);
+      break;
+    case "error":
+      console.log(`[${id}] error: ${e.message}`);
+      break;
+    default:
+      console.log(`[${id}] ${e.type}: ${e.description ?? ""}`);
+  }
+}
+
+await fastify.listen({ port: PORT, host: "0.0.0.0" });
+console.log(`Listening on :${PORT}. Voice webhook: https://${DOMAIN}/twiml`);

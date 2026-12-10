@@ -1,0 +1,396 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>On-call voice agent</title>
+<style>
+  :root {
+    --bg: #0e1116; --panel: #161b22; --line: #262d38; --text: #e6e9ee; --dim: #8b95a5;
+    --bad: #f0616d; --warn: #e5a23c; --good: #3fb97f; --accent: #6ea8fe;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; }
+  header { display: flex; align-items: baseline; gap: 14px; padding: 18px 28px; border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 17px; margin: 0; font-weight: 650; letter-spacing: .01em; }
+  header p { margin: 0; color: var(--dim); font-size: 13px; }
+  main { display: grid; grid-template-columns: minmax(320px, 420px) 1fr; gap: 20px; padding: 20px 28px 40px; max-width: 1280px; margin: 0 auto; }
+  @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px; }
+  h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .09em; color: var(--dim); margin: 0 0 12px; font-weight: 600; }
+  .col { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
+
+  /* call panel */
+  .call { display: flex; flex-direction: column; gap: 12px; }
+  .row { display: flex; gap: 10px; align-items: center; }
+  input[type=text] { flex: 1; min-width: 0; background: var(--bg); border: 1px solid var(--line); color: var(--text); border-radius: 8px; padding: 10px 12px; font: inherit; }
+  input[type=text]:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  button { font: inherit; font-weight: 600; border: 0; border-radius: 8px; padding: 11px 16px; cursor: pointer; color: #0b0e12; background: var(--good); }
+  button.hang { background: var(--bad); color: #fff; }
+  button.ghost { background: transparent; color: var(--text); border: 1px solid var(--line); font-weight: 500; }
+  button:disabled { opacity: .5; cursor: default; }
+  #callBtn { flex: 1; padding: 14px 16px; font-size: 16px; }
+  .status { display: flex; align-items: center; gap: 8px; color: var(--dim); font-size: 13px; min-height: 20px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); flex: none; }
+  .dot.live { background: var(--good); box-shadow: 0 0 0 4px rgba(63,185,127,.18); }
+  .dot.err { background: var(--bad); }
+  .hint { color: var(--dim); font-size: 13px; margin: 0; }
+  .hint b { color: var(--text); font-weight: 600; }
+  .try { margin: 0; padding-left: 18px; color: var(--dim); font-size: 13px; }
+  .try li { margin: 2px 0; }
+  .try q { color: var(--text); quotes: "“" "”"; }
+
+  /* transcript */
+  #log { display: flex; flex-direction: column; gap: 10px; max-height: 52vh; overflow-y: auto; padding-right: 4px; }
+  .msg { max-width: 92%; padding: 9px 12px; border-radius: 10px; overflow-wrap: anywhere; }
+  .msg.agent { background: #1d2530; align-self: flex-start; border-top-left-radius: 3px; }
+  .msg.caller { background: #1f3350; align-self: flex-end; border-top-right-radius: 3px; }
+  .msg.cut::after { content: " — interrupted"; color: var(--warn); font-size: 12px; }
+  .evt { align-self: center; font: 12px var(--mono); color: var(--dim); text-align: center; overflow-wrap: anywhere; }
+  .evt.act { color: var(--good); }
+  .evt.pend { color: var(--warn); }
+  .empty { color: var(--dim); font-size: 13px; margin: 0; }
+
+  /* incident */
+  .inc { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
+  .inc .id { font: 600 15px var(--mono); }
+  .badge { font-size: 11px; font-weight: 700; letter-spacing: .06em; padding: 3px 8px; border-radius: 999px; background: var(--line); color: var(--text); text-transform: uppercase; }
+  .badge.bad { background: rgba(240,97,109,.16); color: var(--bad); }
+  .badge.warn { background: rgba(229,162,60,.16); color: var(--warn); }
+  .badge.good { background: rgba(63,185,127,.16); color: var(--good); }
+  .inc .title { flex-basis: 100%; margin: 0; }
+  .inc .impact { flex-basis: 100%; margin: 0; color: var(--dim); font-size: 13px; }
+  .tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+  @media (max-width: 1040px) { .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .tile { border: 1px solid var(--line); border-radius: 8px; padding: 12px; min-width: 0; }
+  .tile .k { font-size: 12px; color: var(--dim); }
+  .tile .v { font: 600 26px/1.2 var(--mono); font-variant-numeric: tabular-nums; margin-top: 4px; white-space: nowrap; }
+  .tile .v small { font-size: 13px; font-weight: 500; color: var(--dim); margin-left: 3px; }
+  .tile .s { font-size: 12px; color: var(--dim); margin-top: 2px; }
+  .bad-t { color: var(--bad); } .warn-t { color: var(--warn); } .good-t { color: var(--good); }
+  svg#spark { width: 100%; height: 120px; display: block; margin-top: 14px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 7px 8px; border-top: 1px solid var(--line); white-space: nowrap; }
+  th { color: var(--dim); font-weight: 500; font-size: 12px; border-top: 0; }
+  td.num, th.num { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .tablewrap { overflow-x: auto; }
+  #actions { list-style: none; margin: 0; padding: 0; font-size: 13px; }
+  #actions li { padding: 6px 0; border-top: 1px solid var(--line); display: flex; gap: 10px; }
+  #actions li:first-child { border-top: 0; }
+  #actions time { font-family: var(--mono); color: var(--dim); flex: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>On-call voice agent</h1>
+  <p>A phone agent that briefs the on-call engineer and acts on what they say. The incident below is simulated and resets on every call.</p>
+</header>
+<main>
+  <div class="col">
+    <section class="call">
+      <h2>Talk to the agent</h2>
+      <div class="row" id="codeRow">
+        <input type="text" id="code" placeholder="Access code" autocomplete="off" aria-label="Access code">
+      </div>
+      <div class="row">
+        <button id="callBtn">Call from this browser</button>
+        <button id="muteBtn" class="ghost" hidden>Mute</button>
+      </div>
+      <div class="row">
+        <button id="pageBtn" class="ghost" style="flex:1">Trigger the incident: agent phones the on-call engineer</button>
+      </div>
+      <div class="status" role="status"><span class="dot" id="dot"></span><span id="status">Not connected. Your browser will ask for the microphone.</span></div>
+      <p class="hint" id="phoneHint" hidden>Or dial <b id="phone"></b> from any phone.</p>
+      <ul class="try">
+        <li><q>Give me the briefing.</q></li>
+        <li><q>What do the logs say?</q> (try cutting in while it talks)</li>
+        <li><q>Roll it back.</q> then <q>Yes.</q></li>
+        <li><q>Did it work?</q></li>
+      </ul>
+    </section>
+    <section>
+      <h2>Conversation</h2>
+      <div id="log" aria-live="polite"><p class="empty">The transcript appears here during a call.</p></div>
+    </section>
+  </div>
+
+  <div class="col">
+    <section>
+      <h2>Incident</h2>
+      <div class="inc">
+        <span class="id" id="incId">INC-2041</span>
+        <span class="badge bad" id="incSev">SEV2</span>
+        <span class="badge" id="incStatus">waiting for a call</span>
+        <p class="title" id="incTitle">checkout-api 5xx error rate above threshold</p>
+        <p class="impact" id="incImpact">Start a call to load the live incident.</p>
+      </div>
+    </section>
+    <section>
+      <h2>checkout-api</h2>
+      <div class="tiles">
+        <div class="tile"><div class="k">Error rate</div><div class="v" id="tErr">–</div><div class="s">alert above 2%</div></div>
+        <div class="tile"><div class="k">p99 latency</div><div class="v" id="tP99">–</div><div class="s">normal ≈ 240 ms</div></div>
+        <div class="tile"><div class="k">Memory</div><div class="v" id="tMem">–</div><div class="s">of pod limit</div></div>
+        <div class="tile"><div class="k">Version</div><div class="v" id="tVer">–</div><div class="s" id="tRep">&nbsp;</div></div>
+      </div>
+      <svg id="spark" viewBox="0 0 600 120" preserveAspectRatio="none" role="img" aria-label="Error rate during this call"></svg>
+    </section>
+    <section>
+      <h2>Services</h2>
+      <div class="tablewrap"><table>
+        <thead><tr><th>Service</th><th>Health</th><th>Version</th><th class="num">Errors</th><th class="num">p99</th><th class="num">Replicas</th></tr></thead>
+        <tbody id="svc"><tr><td colspan="6" style="color:var(--dim)">No call yet.</td></tr></tbody>
+      </table></div>
+    </section>
+    <section>
+      <h2>Actions taken on this call</h2>
+      <ul id="actions"><li style="color:var(--dim)">Nothing yet.</li></ul>
+    </section>
+  </div>
+</main>
+
+<script src="/vendor/twilio.min.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+const watchPhone = params.get("watch") === "phone";
+if (params.get("code")) $("code").value = params.get("code");
+
+let device = null, call = null, source = null, liveMsg = null, paging = null;
+const points = []; // error-rate samples for the sparkline
+
+function setStatus(text, kind) {
+  $("status").textContent = text;
+  $("dot").className = "dot" + (kind ? " " + kind : "");
+}
+
+function el(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined) n.textContent = text;
+  return n;
+}
+
+function addLog(node) {
+  const log = $("log");
+  log.querySelector(".empty")?.remove();
+  log.appendChild(node);
+  log.scrollTop = log.scrollHeight;
+}
+
+function resetView() {
+  $("log").replaceChildren();
+  points.length = 0;
+  liveMsg = null;
+}
+
+function tone(pct) { return pct >= 5 ? "bad" : pct >= 2 ? "warn" : "good"; }
+
+function render(state) {
+  const inc = state.incident;
+  $("incId").textContent = inc.incident_id;
+  $("incSev").textContent = inc.severity;
+  $("incTitle").textContent = inc.title;
+  $("incImpact").textContent = inc.customer_impact + ` Open for ${inc.open_for_minutes} min.` + (inc.escalated_to ? ` Paged: ${inc.escalated_to}.` : "");
+  const st = $("incStatus");
+  st.textContent = inc.acknowledged_by ? "acknowledged" : "unacknowledged";
+  st.className = "badge " + (inc.acknowledged_by ? "good" : "warn");
+
+  const c = state.services.find((s) => s.service === "checkout-api");
+  const t = tone(c.error_rate_percent);
+  $("tErr").innerHTML = ""; $("tErr").append(c.error_rate_percent.toFixed(1), el("small", "", "%")); $("tErr").className = "v " + t + "-t";
+  $("tP99").innerHTML = ""; $("tP99").append(c.p99_latency_ms.toLocaleString("en-US"), el("small", "", "ms")); $("tP99").className = "v " + (c.p99_latency_ms > 1000 ? "bad-t" : c.p99_latency_ms > 500 ? "warn-t" : "good-t");
+  $("tMem").innerHTML = ""; $("tMem").append(String(c.memory_percent), el("small", "", "%")); $("tMem").className = "v " + (c.memory_percent > 85 ? "bad-t" : c.memory_percent > 70 ? "warn-t" : "good-t");
+  $("tVer").textContent = c.version;
+  $("tRep").textContent = c.replicas + " replicas";
+
+  $("svc").replaceChildren(...state.services.map((s) => {
+    const tr = el("tr");
+    const badge = el("span", "badge " + tone(s.error_rate_percent), s.health);
+    const health = el("td"); health.appendChild(badge);
+    tr.append(el("td", "", s.service), health, el("td", "", s.version), el("td", "num", s.error_rate_percent.toFixed(1) + "%"), el("td", "num", s.p99_latency_ms.toLocaleString("en-US") + " ms"), el("td", "num", String(s.replicas)));
+    return tr;
+  }));
+
+  const list = $("actions");
+  if (state.actions.length) {
+    list.replaceChildren(...state.actions.map((a) => {
+      const li = el("li");
+      const time = el("time", "", new Date(a.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }));
+      li.append(time, el("span", "", describe(a)));
+      return li;
+    }));
+  } else {
+    list.replaceChildren(el("li", "", "Nothing yet."));
+    list.firstChild.style.color = "var(--dim)";
+  }
+
+  points.push(c.error_rate_percent);
+  if (points.length > 240) points.shift();
+  drawSpark();
+}
+
+function describe(a) {
+  switch (a.action) {
+    case "acknowledge": return "Incident acknowledged; paging stopped";
+    case "status_update": return "Status update posted: " + a.message;
+    case "escalate": return "Paged " + a.to + (a.reason ? " — " + a.reason : "");
+    case "rollback": return `Rolled back ${a.service} from ${a.from} to ${a.to}`;
+    case "restart": return `Restarted ${a.service}`;
+    case "scale": return `Scaled ${a.service} from ${a.from} to ${a.to} replicas`;
+    default: return a.action;
+  }
+}
+
+function drawSpark() {
+  const svg = $("spark"), W = 600, H = 120, pad = 6, max = 20;
+  const y = (v) => H - pad - (Math.min(v, max) / max) * (H - pad * 2);
+  const n = Math.max(points.length, 60);
+  const x = (i) => (i / (n - 1)) * W;
+  const path = points.map((v, i) => (i ? "L" : "M") + x(i).toFixed(1) + " " + y(v).toFixed(1)).join(" ");
+  const last = points.at(-1) ?? 0;
+  const color = { bad: "#f0616d", warn: "#e5a23c", good: "#3fb97f" }[tone(last)];
+  svg.innerHTML =
+    `<line x1="0" x2="${W}" y1="${y(2)}" y2="${y(2)}" stroke="#8b95a5" stroke-width="1" stroke-dasharray="4 4" vector-effect="non-scaling-stroke"/>` +
+    `<text x="4" y="${y(2) - 5}" fill="#8b95a5" font-size="11" font-family="ui-monospace,Menlo,monospace">2% alert threshold</text>` +
+    (path ? `<path d="${path}" fill="none" stroke="${color}" stroke-width="2" vector-effect="non-scaling-stroke" stroke-linejoin="round"/>` : "");
+}
+
+function onEvent(e) {
+  switch (e.type) {
+    case "call_started":
+      resetView();
+      addLog(el("div", "msg agent", e.greeting));
+      render(e.state);
+      if (watchPhone) setStatus("Watching a live phone call.", "live");
+      break;
+    case "state":
+      render(e.state);
+      break;
+    case "token":
+      if (!liveMsg) { liveMsg = el("div", "msg agent", ""); addLog(liveMsg); }
+      liveMsg.textContent += e.token;
+      $("log").scrollTop = $("log").scrollHeight;
+      break;
+    case "agent":
+      if (liveMsg) {
+        if (e.text) liveMsg.textContent = e.text; else liveMsg.remove();
+        if (e.interrupted && e.text) liveMsg.classList.add("cut");
+      }
+      liveMsg = null;
+      break;
+    case "caller":
+      addLog(el("div", "msg caller", e.text));
+      break;
+    case "tool":
+      addLog(el("div", "evt", "lookup · " + e.name.replaceAll("_", " ") + (e.input?.service ? " · " + e.input.service : "")));
+      break;
+    case "action_pending":
+      addLog(el("div", "evt pend", "waiting for a spoken yes · " + e.description));
+      break;
+    case "action":
+      addLog(el("div", "evt act", "executed · " + e.description));
+      break;
+    case "action_cancelled":
+      addLog(el("div", "evt", "cancelled · " + e.description));
+      break;
+    case "call_status":
+      if (paging) {
+        const text = { ringing: "Ringing " + paging + "…", "in-progress": "On-call engineer answered. Listening in.", "no-answer": "No answer.", busy: "The line was busy.", failed: "The call failed.", canceled: "The call was cancelled." }[e.status];
+        if (text) setStatus(text, e.status === "in-progress" ? "live" : e.status === "ringing" ? "" : "err");
+        if (["no-answer", "busy", "failed", "canceled", "completed"].includes(e.status)) { $("pageBtn").disabled = false; if (e.status === "completed") setStatus("Call ended.", ""); paging = null; }
+      }
+      break;
+    case "call_ended":
+      render(e.state);
+      addLog(el("div", "evt", "call ended"));
+      if (watchPhone) setStatus("Waiting for the next phone call.", "");
+      break;
+  }
+}
+
+function watch(view) {
+  source?.close();
+  source = new EventSource(`/api/events?view=${encodeURIComponent(view)}&code=${encodeURIComponent($("code").value.trim())}`);
+  source.onmessage = (m) => onEvent(JSON.parse(m.data));
+}
+
+async function getToken() {
+  const res = await fetch("/api/token", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: $("code").value.trim() }) });
+  if (res.status === 401) throw new Error("That access code isn't right.");
+  if (!res.ok) throw new Error("Couldn't get a call token from the server.");
+  return res.json();
+}
+
+function idle(message, kind) {
+  call = null;
+  $("callBtn").textContent = "Call from this browser";
+  $("callBtn").className = "";
+  $("callBtn").disabled = false;
+  $("muteBtn").hidden = true;
+  $("muteBtn").textContent = "Mute";
+  setStatus(message, kind);
+}
+
+async function startCall() {
+  $("callBtn").disabled = true;
+  setStatus("Connecting…");
+  try {
+    const { token, viewId, phoneNumber } = await getToken();
+    if (phoneNumber) { $("phone").textContent = phoneNumber; $("phoneHint").hidden = false; }
+    watch(viewId);
+    device?.destroy();
+    device = new Twilio.Device(token, { logLevel: "error" });
+    device.on("error", (err) => idle("Call problem: " + (err.message || err.code), "err"));
+    call = await device.connect({ params: { viewId } });
+    call.on("accept", () => {
+      setStatus("On the call. Just talk.", "live");
+      $("callBtn").textContent = "Hang up";
+      $("callBtn").className = "hang";
+      $("callBtn").disabled = false;
+      $("muteBtn").hidden = false;
+    });
+    call.on("disconnect", () => idle("Call ended. Call again for a fresh incident.", ""));
+    call.on("cancel", () => idle("Call cancelled.", ""));
+    call.on("error", (err) => idle("Call problem: " + (err.message || err.code), "err"));
+  } catch (err) {
+    idle(err.name === "NotAllowedError" ? "Microphone access was blocked. Allow it for this page and try again." : err.message, "err");
+  }
+}
+
+$("callBtn").addEventListener("click", () => {
+  if (call) call.disconnect();
+  else startCall();
+});
+$("muteBtn").addEventListener("click", () => {
+  if (!call) return;
+  const next = !call.isMuted();
+  call.mute(next);
+  $("muteBtn").textContent = next ? "Unmute" : "Mute";
+});
+$("pageBtn").addEventListener("click", async () => {
+  $("pageBtn").disabled = true;
+  setStatus("Placing the call…");
+  try {
+    const res = await fetch("/api/page", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: $("code").value.trim() }) });
+    const body = await res.json();
+    if (!res.ok) throw new Error(body.error || "Couldn't place the call.");
+    paging = body.to;
+    resetView();
+    watch(body.viewId);
+    setStatus("Calling " + body.to + "…");
+  } catch (err) {
+    $("pageBtn").disabled = false;
+    setStatus(err.message, "err");
+  }
+});
+$("code").addEventListener("keydown", (e) => { if (e.key === "Enter" && !call) startCall(); });
+
+if (watchPhone) {
+  setStatus("Waiting for the next phone call.", "");
+  watch("phone");
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,10 @@
+node_modules
+.env
+.env.*
+!.env.example
+api_key.txt
+claude_api_key.txt
+data
+.git
+.idea
+*.log

@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Speech recognition test</title>
+<style>
+  :root { --bg:#0e1116; --panel:#161b22; --line:#262d38; --text:#e6e9ee; --dim:#8b95a5; --bad:#f0616d; --warn:#e5a23c; --good:#3fb97f; --accent:#6ea8fe; --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif; }
+  header { padding:18px 28px; border-bottom:1px solid var(--line); }
+  header h1 { font-size:17px; margin:0 0 2px; }
+  header p { margin:0; color:var(--dim); font-size:13px; }
+  main { display:grid; grid-template-columns:minmax(320px,440px) 1fr; gap:20px; padding:20px 28px 40px; max-width:1280px; margin:0 auto; }
+  @media (max-width:860px) { main { grid-template-columns:1fr; } }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:18px; min-width:0; }
+  h2 { font-size:11px; text-transform:uppercase; letter-spacing:.09em; color:var(--dim); margin:0 0 12px; font-weight:600; }
+  .col { display:flex; flex-direction:column; gap:20px; min-width:0; }
+  .row { display:flex; gap:10px; align-items:center; margin-bottom:10px; flex-wrap:wrap; }
+  label { font-size:13px; color:var(--dim); }
+  input[type=text], select { flex:1; min-width:0; background:var(--bg); border:1px solid var(--line); color:var(--text); border-radius:8px; padding:10px 12px; font:inherit; }
+  button { font:inherit; font-weight:600; border:0; border-radius:8px; padding:11px 14px; cursor:pointer; color:#0b0e12; background:var(--good); flex:1; }
+  button.ghost { background:transparent; color:var(--text); border:1px solid var(--line); font-weight:500; }
+  button.hang { background:var(--bad); color:#fff; }
+  button:disabled { opacity:.5; cursor:default; }
+  :focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  .status { color:var(--dim); font-size:13px; min-height:20px; }
+  ol { margin:0; padding-left:26px; font-size:18px; line-height:1.9; }
+  .heard { font:14px var(--mono); color:var(--dim); overflow-wrap:anywhere; }
+  .heard div { padding:4px 0; border-top:1px solid var(--line); }
+  .heard div:first-child { border-top:0; }
+  .tablewrap { overflow-x:auto; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:7px 8px; border-top:1px solid var(--line); white-space:nowrap; vertical-align:top; }
+  th { color:var(--dim); font-weight:500; font-size:12px; border-top:0; }
+  td.num, th.num { text-align:right; font-family:var(--mono); font-variant-numeric:tabular-nums; }
+  td.wrap { white-space:normal; font:12px var(--mono); color:var(--dim); min-width:260px; }
+  .good-t { color:var(--good); } .warn-t { color:var(--warn); } .bad-t { color:var(--bad); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Speech recognition test</h1>
+  <p>Read the same sentences under each recognizer. The agent stays silent and only listens; nothing is sent to the language model.</p>
+</header>
+<main>
+  <div class="col">
+    <section>
+      <h2>Run a test</h2>
+      <div class="row"><input type="text" id="code" placeholder="Access code" autocomplete="off" aria-label="Access code"></div>
+      <div class="row"><label for="profile">Recognizer</label><select id="profile"></select></div>
+      <div class="row">
+        <button id="browserBtn">Test in this browser</button>
+        <button id="phoneBtn" class="ghost">Test by phone call</button>
+      </div>
+      <div class="status" id="status" role="status">Pick a recognizer, start, read the list, then hang up.</div>
+    </section>
+    <section>
+      <h2>Read these aloud, pausing after each</h2>
+      <ol id="sentences"></ol>
+    </section>
+  </div>
+  <div class="col">
+    <section>
+      <h2>Heard on this run</h2>
+      <div class="heard" id="heard"><div>Nothing yet.</div></div>
+    </section>
+    <section>
+      <h2>Results</h2>
+      <div class="tablewrap"><table>
+        <thead><tr><th>Recognizer</th><th>Line</th><th class="num">Word errors</th><th class="num">Error rate</th><th class="num">Exact sentences</th><th>Heard</th></tr></thead>
+        <tbody id="results"><tr><td colspan="6" style="color:var(--dim)">No runs yet.</td></tr></tbody>
+      </table></div>
+    </section>
+  </div>
+</main>
+<script src="/vendor/twilio.min.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+const qs = new URLSearchParams(location.search);
+if (qs.get("code")) $("code").value = qs.get("code");
+const code = () => $("code").value.trim();
+const post = (url, body) => fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: code(), ...body }) });
+let device = null, call = null, source = null, results = [];
+
+function el(tag, cls, text) { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; }
+
+function renderResults() {
+  if (!results.length) return;
+  $("results").replaceChildren(...results.slice().reverse().map((r) => {
+    const tr = el("tr");
+    const tone = r.wordErrorRate <= 5 ? "good-t" : r.wordErrorRate <= 15 ? "warn-t" : "bad-t";
+    tr.append(el("td", "", r.profile), el("td", "", r.line), el("td", "num", `${r.wordErrors} / ${r.words}`), el("td", "num " + tone, r.wordErrorRate.toFixed(1) + "%"), el("td", "num", `${r.sentencesExact} / ${r.sentences}`), el("td", "wrap", r.heard.join(" | ")));
+    return tr;
+  }));
+}
+
+async function load() {
+  const res = await post("/api/stt", {});
+  if (!res.ok) { $("status").textContent = "Enter the access code, then reload."; return false; }
+  const data = await res.json();
+  $("profile").replaceChildren(...data.profiles.map((p) => { const o = el("option", "", p + (p === data.current ? " (current default)" : "")); o.value = p; return o; }));
+  $("sentences").replaceChildren(...data.sentences.map((s) => el("li", "", s)));
+  results = data.results;
+  renderResults();
+  return true;
+}
+
+function watch(viewId) {
+  source?.close();
+  $("heard").replaceChildren();
+  source = new EventSource(`/api/events?view=${viewId}&code=${encodeURIComponent(code())}`);
+  source.onmessage = (m) => {
+    const e = JSON.parse(m.data);
+    if (e.type === "caller") $("heard").appendChild(el("div", "", e.text));
+    if (e.type === "call_status" && ["no-answer", "busy", "failed", "canceled"].includes(e.status)) { $("status").textContent = "The call did not connect: " + e.status + "."; setIdle(); }
+    if (e.type === "stt_result") {
+      if (e.result.heard.length) { results.push(e.result); renderResults(); $("status").textContent = `Done: ${e.result.wordErrors} word errors out of ${e.result.words}. Pick the next recognizer.`; }
+      else $("status").textContent = "The call ended before anything was heard.";
+      setIdle();
+    }
+  };
+}
+
+function setIdle() {
+  call = null;
+  $("browserBtn").textContent = "Test in this browser";
+  $("browserBtn").className = "";
+  $("browserBtn").disabled = false;
+  $("phoneBtn").disabled = false;
+}
+
+$("browserBtn").addEventListener("click", async () => {
+  if (call) { call.disconnect(); return; }
+  $("browserBtn").disabled = true; $("phoneBtn").disabled = true;
+  $("status").textContent = "Connecting…";
+  try {
+    const res = await post("/api/token", {});
+    if (!res.ok) throw new Error("That access code isn't right.");
+    const { token, viewId } = await res.json();
+    watch(viewId);
+    device?.destroy();
+    device = new Twilio.Device(token, { logLevel: "error" });
+    device.on("error", (err) => { $("status").textContent = "Call problem: " + (err.message || err.code); setIdle(); });
+    call = await device.connect({ params: { viewId, stt: $("profile").value, mode: "dictation" } });
+    call.on("accept", () => { $("status").textContent = "Listening. Read the list, then press Hang up."; $("browserBtn").textContent = "Hang up"; $("browserBtn").className = "hang"; $("browserBtn").disabled = false; });
+    call.on("error", (err) => { $("status").textContent = "Call problem: " + (err.message || err.code); setIdle(); });
+  } catch (err) {
+    $("status").textContent = err.name === "NotAllowedError" ? "Microphone access was blocked." : err.message;
+    setIdle();
+  }
+});
+
+$("phoneBtn").addEventListener("click", async () => {
+  $("browserBtn").disabled = true; $("phoneBtn").disabled = true;
+  $("status").textContent = "Placing the call…";
+  const res = await post("/api/page", { stt: $("profile").value, mode: "dictation" });
+  const body = await res.json();
+  if (!res.ok) { $("status").textContent = body.error || "Couldn't place the call."; setIdle(); return; }
+  watch(body.viewId);
+  $("status").textContent = `Calling ${body.to}. Answer, read the list, then hang up.`;
+});
+
+$("code").addEventListener("change", load);
+load();
+</script>
+</body>
+</html>

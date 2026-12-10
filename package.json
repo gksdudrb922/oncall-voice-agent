@@ -1,0 +1,24 @@
+{
+  "name": "oncall-voice-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "A voice AI agent that briefs the on-call engineer by phone and acts on their spoken decisions. Built on Twilio Conversation Relay.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node --env-file=.env src/server.js",
+    "dev": "node --env-file=.env --watch src/server.js",
+    "chat": "node --env-file=.env scripts/chat.js"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.19.0",
+    "@fastify/formbody": "^9.0.2",
+    "@fastify/websocket": "^11.3.8",
+    "@twilio/voice-sdk": "^2.19.1",
+    "fastify": "^5.12.8",
+    "twilio": "^6.4.0"
+  }
+}
