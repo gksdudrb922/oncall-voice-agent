@@ -315,7 +315,7 @@ export class CallSession {
 
     if (this.watching && Date.now() - (this.lastReadingAt || 0) > 3000) {
       const age = this.lastReadingAt ? `${Math.round((Date.now() - this.lastReadingAt) / 1000)} seconds old` : "not taken since the action ran";
-      this.notes.push(`Your last status reading for ${this.watching} is ${age} and the numbers have moved since. If this turn is about how things are now or whether the action worked, call get_service_status before answering.`);
+      this.notes.push(`Your last status reading for ${this.watching} is ${age} and the numbers have moved since. If the caller is asking how things are now or whether the action worked, call get_service_status before answering. If instead they asked you to wait and check later, do not check now: say you will, in a few words, and the phone system will prompt you when it is time.`);
     }
     await this.#runTurn([{ type: "text", text: said }]);
   }
@@ -360,7 +360,7 @@ export class CallSession {
       this.lastReadingAt = Date.now(); // nothing to re-check in the first seconds after it ran
       this.followUps = 0;
       this.followUp = p.args.service; // if the caller goes quiet, report how it went instead of asking if they're there
-      this.notes.push(`The caller heard the read-back and said yes. The phone system executed: ${p.description}. Result: ${JSON.stringify(result)}`);
+      this.notes.push(`The caller heard the read-back and said yes. The phone system executed: ${p.description}. Result: ${JSON.stringify(result)} Tell the caller in one sentence that it ran and that you will report back once the numbers settle. Do not look up the status in this turn: readings need about twenty seconds to move, and the phone system will prompt you to check.`);
     } else if (no) {
       this.pending = null;
       this.emit({ type: "action_cancelled", description: p.description });
