@@ -357,6 +357,7 @@ export class CallSession {
       this.pending = null;
       this.emit({ type: "action", description: p.description, result });
       this.watching = p.args.service;
+      this.lastReadingAt = Date.now(); // nothing to re-check in the first seconds after it ran
       this.followUps = 0;
       this.followUp = p.args.service; // if the caller goes quiet, report how it went instead of asking if they're there
       this.notes.push(`The caller heard the read-back and said yes. The phone system executed: ${p.description}. Result: ${JSON.stringify(result)}`);
