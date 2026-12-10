@@ -6,6 +6,12 @@ primary_region = "iad" # close to Twilio's US media region and the Claude API
   PORT = "8080"
   PUBLIC_DOMAIN = "oncall-voice-agent.fly.dev"
   SIGNATURE_MODE = "enforce"
+  # Spend limits for the public line (a call costs about $0.08 a minute)
+  MAX_CALL_SECONDS = "360"
+  MAX_CONCURRENT_CALLS = "2"
+  MAX_CALLS_PER_DAY = "25"
+  MAX_CALLS_PER_CALLER = "6"
+  MAX_MINUTES_PER_DAY = "40"
 
 [http_service]
   internal_port = 8080

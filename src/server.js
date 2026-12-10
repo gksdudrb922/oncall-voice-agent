@@ -23,6 +23,8 @@ const ONCALL_NUMBERS = (process.env.ONCALL_NUMBERS || "").split(",").map((n) => 
 const MAX_PAGES_PER_DAY = Number(process.env.MAX_PAGES_PER_DAY || 20);
 const PAGE_COOLDOWN_SECONDS = Number(process.env.PAGE_COOLDOWN_SECONDS || 60);
 const MAX_CALL_SECONDS = Number(process.env.MAX_CALL_SECONDS || 600);
+const MAX_MINUTES_PER_DAY = Number(process.env.MAX_MINUTES_PER_DAY || 60);
+const MAX_CALLS_PER_CALLER = Number(process.env.MAX_CALLS_PER_CALLER || 6);
 const OUTBOUND_GREETING =
   "Hi, this is your AI on-call assistant, calling because an incident just opened. Heads up, this call may be transcribed. " +
   "Incident twenty forty-one: checkout API is failing about eighteen percent of requests. " +
@@ -60,16 +62,34 @@ function signatureOk(req, url, params) {
 const active = new Set();
 let day = "";
 let callsToday = 0;
-function admitCall() {
+let secondsToday = 0;
+let pausedDay = ""; // set when a Twilio usage alert fires: no more calls that day
+const perCaller = new Map(); // caller -> calls today
+function rollDay() {
   const today = new Date().toISOString().slice(0, 10);
   if (today !== day) {
     day = today;
     callsToday = 0;
+    secondsToday = 0;
+    perCaller.clear();
   }
+  return today;
+}
+function admitCall(caller) {
+  const today = rollDay();
+  if (pausedDay === today) return "daily_limit";
   if (active.size >= MAX_CONCURRENT_CALLS) return "busy";
   if (callsToday >= MAX_CALLS_PER_DAY) return "daily_limit";
+  if (secondsToday >= MAX_MINUTES_PER_DAY * 60) return "daily_limit";
+  // The allow-listed engineer is exempt from the per-caller cap; everyone else gets a few calls a day.
+  if (caller && !ONCALL_NUMBERS.includes(caller) && (perCaller.get(caller) || 0) >= MAX_CALLS_PER_CALLER) return "caller_limit";
+  if (caller) perCaller.set(caller, (perCaller.get(caller) || 0) + 1);
   callsToday++;
   return null;
+}
+function recordCallSeconds(startedAt) {
+  rollDay();
+  secondsToday += Math.ceil((Date.now() - startedAt) / 1000);
 }
 
 function codeOk(code) {
@@ -147,6 +167,7 @@ fastify.post("/api/page", async (req, reply) => {
   if (wait > 0) return reply.code(429).send({ error: `That number was just called. Try again in ${wait} seconds.` });
   if (pagesToday >= MAX_PAGES_PER_DAY) return reply.code(429).send({ error: "The outbound call limit for today is used up." });
   if (active.size >= MAX_CONCURRENT_CALLS) return reply.code(429).send({ error: "All lines are in use. Try again in a few minutes." });
+  if (pausedDay === today || secondsToday >= MAX_MINUTES_PER_DAY * 60) return reply.code(429).send({ error: "The line has reached its limit for today." });
   pagesToday++;
   lastPaged.set(to, Date.now());
   const viewId = randomBytes(12).toString("hex");
@@ -169,6 +190,20 @@ fastify.post("/api/page", async (req, reply) => {
     lastPaged.delete(to);
     return reply.code(502).send({ error: `Twilio refused the call: ${err.message}` });
   }
+});
+
+// Twilio usage trigger: account spend crossed a threshold. Pause the line for the day and tell the owner.
+fastify.post("/usage-alert", async (req, reply) => {
+  if (!signatureOk(req, `https://${DOMAIN}${req.url}`, req.body || {})) return reply.code(403).send("Forbidden");
+  const { CurrentValue, TriggerValue, Recurring, UsageCategory } = req.body || {};
+  pausedDay = new Date().toISOString().slice(0, 10);
+  console.warn(`[usage] ${UsageCategory} ${Recurring || "total"} reached ${CurrentValue} (threshold ${TriggerValue}); line paused for today`);
+  const owner = ONCALL_NUMBERS[0];
+  if (owner) {
+    const body = `Twilio spend alert: $${CurrentValue} ${Recurring || "total"} (limit $${TriggerValue}). On-call agent line paused until 00:00 UTC.`.slice(0, 140);
+    rest.messages.create({ to: owner, from: process.env.TWILIO_PHONE_NUMBER, body }).catch((err) => console.error(`[usage] could not text the owner: ${err.message}`));
+  }
+  reply.code(204).send();
 });
 
 // Progress of an outbound call, relayed to the tab that triggered it.
@@ -207,10 +242,16 @@ fastify.post("/twiml", async (req, reply) => {
     return reply.code(403).send("Forbidden");
   }
   const response = new twilio.twiml.VoiceResponse();
-  const refused = admitCall();
+  const refused = admitCall(req.body?.Direction === "outbound-api" ? req.body?.To : req.body?.From);
   if (refused) {
     console.log(`[call] ${req.body?.CallSid} refused: ${refused}`);
-    response.say(refused === "busy" ? "All demo lines are in use right now. Please try again in a few minutes." : "This demo line has reached its limit for today. Please try again tomorrow.");
+    response.say(
+      refused === "busy"
+        ? "All demo lines are in use right now. Please try again in a few minutes."
+        : refused === "caller_limit"
+          ? "You have reached today's limit of calls to this demo line. Please try again tomorrow."
+          : "This demo line has reached its limit for today. Please try again tomorrow.",
+    );
     response.hangup();
     return reply.type("text/xml").send(response.toString());
   }
@@ -267,6 +308,7 @@ fastify.register(async (app) => {
     let channel = PHONE_CHANNEL;
     let ticker = null;
     let dictation = false;
+    const connectedAt = Date.now();
     let engineer = null; // the allow-listed number on this call, if any
     let promptAt = 0; // for logging how long the caller waits for the first word
     const send = (obj) => {
@@ -340,6 +382,7 @@ fastify.register(async (app) => {
     ws.on("close", () => {
       console.log(`[relay] closed ${session?.callSid ?? ""}`);
       clearInterval(ticker);
+      if (session) recordCallSeconds(connectedAt);
       if (session && dictation) {
         active.delete(session);
         const result = session.result();

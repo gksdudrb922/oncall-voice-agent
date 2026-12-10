@@ -86,7 +86,7 @@ This came from a real failure during testing: a caller spoke over the read-back,
 
 **Speech recognition errors are expected.** Domain words that the recognizer gets wrong on accented or noisy lines ("logs", "roll it back", "page") are corrected in code before the model sees them. When an utterance still makes no sense, the agent asks instead of guessing.
 
-**A public phone line has to protect its owner.** Outbound calls go only to numbers listed in server configuration, behind an access code, with a cooldown and a daily cap. Inbound calls have a concurrency cap, a daily cap and a time limit. A silent line is nudged once and then closed.
+**A public phone line has to protect its owner.** Outbound calls go only to numbers listed in server configuration, behind an access code, with a cooldown and a daily cap. Inbound calls have a concurrency cap, a per-caller and overall daily cap, a daily budget of call minutes and a time limit. A silent line is nudged once and then closed. A Twilio usage trigger calls back when account spend crosses a threshold; the server then pauses the line for the day and texts the owner.
 
 ## Try it
 
@@ -133,7 +133,7 @@ Settings (`.env`):
 | `ONCALL_NUMBERS` | Numbers the agent may phone, comma-separated. Nothing else can be dialed |
 | `CLAUDE_MODEL` | Defaults to `claude-haiku-5-5`, chosen for response time |
 | `STT_PROFILE` | Speech recognizer. Defaults to `deepgram-nova-3` |
-| `MAX_CALL_SECONDS`, `MAX_CONCURRENT_CALLS`, `MAX_CALLS_PER_DAY`, `MAX_PAGES_PER_DAY`, `PAGE_COOLDOWN_SECONDS` | Spend limits |
+| `MAX_CALL_SECONDS`, `MAX_CONCURRENT_CALLS`, `MAX_CALLS_PER_DAY`, `MAX_CALLS_PER_CALLER`, `MAX_MINUTES_PER_DAY`, `MAX_PAGES_PER_DAY`, `PAGE_COOLDOWN_SECONDS` | Spend limits |
 | `SIGNATURE_MODE` | `enforce` (default) or `warn` |
 | `SMS_SUMMARY` | `on` (default) texts the recap to the allow-listed number that was on the call; `off` disables it |
 
