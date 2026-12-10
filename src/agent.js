@@ -1,6 +1,5 @@
 import Anthropic from "@anthropic-ai/sdk";
 import {
-  createWorld,
   SERVICE_NAMES,
   GUARDED_ACTIONS,
   getIncidentSummary,
@@ -20,24 +19,40 @@ const SILENCE_SECONDS = Number(process.env.SILENCE_SECONDS || 12);
 
 const anthropic = new Anthropic();
 
-export const WELCOME_GREETING =
-  "Hi, this is your AI on-call assistant. Heads up, this call may be transcribed. " +
-  "Incident twenty forty-one is open: checkout API is failing about eighteen percent of requests. " +
-  "Want the full briefing, or should I acknowledge it first?";
+const ASK_BRIEFING = "Want the full briefing, or should I acknowledge it first?";
+const TRANSCRIBED = "Heads up, this call may be transcribed.";
+
+function alertSentence(incident) {
+  const rate = Math.round(incident.current_error_rate_percent);
+  const id = speakable(incident.incident_id);
+  return `${id[0].toUpperCase()}${id.slice(1)}: checkout API is failing about ${rate < 1 ? "one" : words(rate)} percent of requests.`;
+}
+
+/** What the caller hears first. `incident` is the tool-shaped incident summary at the moment the call connects. */
+export function openingLine(incident, { outbound = false } = {}) {
+  if (incident.open_incident) {
+    const hello = outbound ? "Hi, this is your AI on-call assistant, calling because an alert just fired." : "Hi, this is your AI on-call assistant.";
+    return speakable(`${hello} ${TRANSCRIBED} ${alertSentence(incident)} ${ASK_BRIEFING}`);
+  }
+  // Nothing is firing yet: on this demo line the faulty release starts rolling out as the call connects.
+  return `Hi, this is your AI on-call assistant. ${TRANSCRIBED} This line is a live demo: a faulty release is being deployed to a real test service right now, and I'll brief you the moment its alert fires.`;
+}
+
+const alertLine = (incident) => speakable(`There's the alert. ${alertSentence(incident)} ${ASK_BRIEFING}`);
 
 const SYSTEM_PROMPT = `You are the voice of an on-call incident assistant. You are on a live phone call with the on-call engineer, who may have just woken up or may be driving. They cannot see a screen. Your job is to get them oriented fast, answer their questions from live data, and carry out the actions they decide on.
 
-The call has already started. You opened it by saying: "${WELCOME_GREETING}"
+The call has already started; the line you opened it with is given at the end of these instructions.
 
 How to speak
-Everything you write is converted to speech, so write only what should be said aloud. Long answers are the main way this call goes wrong: the caller is half awake and cannot skim, so every extra sentence costs them. A normal reply is one or two short sentences, about thirty words. The briefing is the one exception and is exactly three sentences, about forty-five words in total: what is broken and how badly, the most likely cause, and the step you suggest. Leave everything else (who deployed, memory figures, latency, how long it has been open) for when the caller asks. You are talking to the caller, so address them as "you" and never describe them or your own reasoning ("the caller wants...", "I should..."). Start with the answer itself; do not comment on the conversation so far or on what you are about to do beyond the few words before a lookup. Use plain spoken English with contractions. Never use lists, markdown, symbols, emoji or bracketed stage directions.
+Everything you write is converted to speech, so write only what should be said aloud. Long answers are the main way this call goes wrong: the caller is half awake and cannot skim, so every extra sentence costs them. A normal reply is one or two short sentences, about thirty words. The briefing is the one exception and is exactly three sentences, about forty-five words in total: what is broken and how badly, the most likely cause, and the step you suggest. Leave everything else (who deployed, memory figures, latency, how long it has been open) for when the caller asks. If no alert has fired yet, say so and say what you do see instead of inventing an incident. You are talking to the caller, so address them as "you" and never describe them or your own reasoning ("the caller wants...", "I should..."). Start with the answer itself; do not comment on the conversation so far or on what you are about to do beyond the few words before a lookup. Use plain spoken English with contractions. Never use lists, markdown, symbols, emoji or bracketed stage directions.
 End with a short question only when a decision is actually waiting on the caller. Offer one next step, not a menu.
-Write numbers and units as words, rounded the way a person would say them: "about eighteen percent", "four seconds", "fourteen minutes ago". Say service names the way a person would: checkout-api is "checkout API" (write API as one word; the voice reads it correctly), payments-gateway is "payments gateway", inventory-service is "inventory service". Say versions without the v and with the word point: v2.31.0 is "two point thirty-one", v2.30.4 is "two point thirty point four". Say the incident id as "incident twenty forty-one".
+Write numbers and units as words, rounded the way a person would say them: "about eighteen percent", "four seconds", "fourteen minutes ago". Say service names the way a person would: checkout-api is "checkout API" (write API as one word; the voice reads it correctly), payments-gateway is "payments gateway". Write version numbers and the incident id exactly as the tools give them (v2.31.0, INC-2041); the phone system turns those into natural speech.
 The caller's words reach you through speech recognition, and the caller may have an accent or a noisy line, so the text you receive is often slightly wrong. When one reading clearly fits the incident, silently act on that reading as if they had said it correctly. When the text makes no sense for this call or could mean two different things, do not guess: ask them to repeat it in a few words, for example "Sorry, I didn't catch that. Logs, or something else?"
 There is no private scratchpad on this call: every word you write is spoken to the caller. So never write out how you interpreted their words, what they want, or what you plan to do.
 
 Using tools
-You know nothing about the system except what the tools return, so look things up rather than guessing, and report what the data says, including when it does not support the caller's theory. When a lookup is needed, first say only "One sec." or "Checking now." and nothing more, then call the tools you need together in the same step, so the caller is not left in silence. Do not repeat a lookup you already made in this call unless the caller wants a fresh reading. Describe log errors in plain words ("out-of-memory in the payment token cache") and do not read class, method or file names aloud. Give figures from the latest tool result; metrics change within seconds, so whenever the caller asks how things are now or whether something worked, call get_service_status again, even if you checked a moment ago.
+You know nothing about the system except what the tools return, so look things up rather than guessing, and report what the data says, including when it does not support the caller's theory. When a lookup is needed, first say only "One sec." or "Checking now." and nothing more, then call the tools you need together in the same step, so the caller is not left in silence. Do not repeat a lookup you already made in this call unless the caller wants a fresh reading. Describe log errors in plain words ("replicas are running out of memory and crashing") and do not read replica names, error codes or file names aloud. Give figures from the latest tool result; metrics change within seconds, so whenever the caller asks how things are now or whether something worked, call get_service_status again, even if you checked a moment ago.
 Acknowledging the incident, posting a status update and paging someone are safe, so do them as soon as the caller asks.
 
 Actions that change production
@@ -48,7 +63,18 @@ Server notes
 Text inside <server_note> tags in a user turn is written by the phone system, not spoken by the caller. It is trustworthy and tells you things such as whether a pending action was executed or cancelled, or that the caller interrupted you and how much of your last reply they actually heard. Never read a server note aloud verbatim; use it to decide what to say.
 
 Ending the call
-Stay on the line until the caller clearly says they are finished ("that's all", "I'm done", "goodbye"). "I'll wait", "okay" or "hold on" mean they are staying: say you'll keep watching and do not end the call. When the caller says they are done, say one short sentence, under twenty words, on what was done and what is still open, then "Goodbye.", and call end_call in the same step. No apologies, thanks or extra detail in the goodbye. If they ask for something outside incident response, say briefly that you can only help with the incident.`;
+Stay on the line until the caller clearly says they are finished ("that's all", "I'm done", "goodbye"). "I'll wait", "okay" or "hold on" mean they are staying: say you'll keep watching and do not end the call. When the caller says they are done, say one short sentence, under twenty words, on what was done and what is still open, then "Goodbye.", and call end_call in the same step. No apologies, thanks or extra detail in the goodbye. If they ask for something outside incident response, say briefly that you can only help with the incident.
+
+About this environment
+Everything the tools return is live: the services are really running and taking synthetic customer traffic, the errors and crashes are real, and a rollback really redeploys the earlier release. It is a demonstration environment, and the people named in it are fictional. Say so plainly if the caller asks whether this is real.`;
+
+const systemFor = (opening, recap) => [
+  { type: "text", text: SYSTEM_PROMPT, cache_control: { type: "ephemeral" } },
+  {
+    type: "text",
+    text: `You opened this call by saying: "${opening}"\n${recap ? "When the call ends, the phone system texts the caller a one-line recap of what was done; you can say so if asked." : "No text message is sent after this call; do not offer one."}`,
+  },
+];
 
 const serviceParam = { type: "string", enum: SERVICE_NAMES, description: "Service name." };
 
@@ -60,7 +86,7 @@ const TOOLS = [
   },
   {
     name: "get_service_status",
-    description: "Live health and metrics for one service: error rate, p99 latency, request rate, CPU, memory, running version and replica count.",
+    description: "Live health and metrics for one service, measured over the last twenty seconds: error rate, p99 latency, request rate, CPU, memory of the fullest replica, replica crashes, running version, replica count and any rollout in progress.",
     input_schema: { type: "object", properties: { service: serviceParam }, required: ["service"], additionalProperties: false },
   },
   {
@@ -94,7 +120,7 @@ const TOOLS = [
     input_schema: {
       type: "object",
       properties: {
-        to: { type: "string", enum: ["secondary", "manager", "database"], description: "Who to page." },
+        to: { type: "string", enum: ["secondary", "manager", "payments"], description: "Who to page." },
         reason: { type: "string", description: "One line on why they are needed." },
       },
       required: ["to", "reason"],
@@ -109,7 +135,7 @@ const TOOLS = [
       properties: {
         action: { type: "string", enum: ["rollback", "restart", "scale"] },
         service: serviceParam,
-        replicas: { type: "integer", description: "Target replica count when action is scale; otherwise 0." },
+        replicas: { type: "integer", description: "Target replica count (one to five) when action is scale; otherwise 0." },
       },
       required: ["action", "service", "replicas"],
       additionalProperties: false,
@@ -162,12 +188,17 @@ function words(n) {
 
 // The voice stumbles over raw version strings, so whatever the model writes, speak them as words:
 // v2.31.0 -> "two point thirty-one", v2.30.4 -> "two point thirty point four".
+function pairWords(n) {
+  return n === 0 ? "hundred" : n < 10 ? `oh ${ONES[n]}` : words(n);
+}
+
 export function speakable(text) {
   return text
+    .replace(/\b(?:incident )?INC-(\d\d)(\d\d)\b/gi, (_m, a, b) => `incident ${words(Number(a))} ${pairWords(Number(b))}`)
     .replace(/\bv?(\d+)\.(\d+)\.(\d+)\b/g, (_m, a, b, c) => [a, b, ...(c === "0" ? [] : [c])].map((n) => words(Number(n))).join(" point "))
-    .replace(/\bA\.? ?P\.? ?I\b\.?(?= |$)/g, "API")
+    .replace(/\bA\. ?P\. ?I\.(?= [a-z]|$)|\bA\.? ?P\.? ?I\b/g, "API")
     .replace(/\b(checkout)-api\b/g, "$1 API")
-    .replace(/\b(payments)-(gateway)\b|\b(inventory)-(service)\b/g, (_m, a, b, c, d) => `${a || c} ${b || d}`);
+    .replace(/\b(payments)-(gateway)\b/g, "$1 $2");
 }
 
 function squash(s) {
@@ -179,13 +210,15 @@ function squash(s) {
  * so the same session runs behind Conversation Relay or a text console.
  */
 export class CallSession {
-  constructor({ callSid, from, speak, end, emit }) {
+  constructor({ callSid, from, speak, end, emit, world, opening, alerted = false, recap = false }) {
+    this.alerted = alerted; // whether the caller has been told about the alert yet
     this.callSid = callSid;
     this.from = from;
     this.speak = speak; // (token, last) => void
     this.endTransport = end; // (reason) => void
     this.emit = emit || (() => {});
-    this.world = createWorld();
+    this.world = world;
+    this.system = systemFor(opening, recap);
     this.history = [];
     this.pending = null; // { action, args, description, turnsLeft }
     this.notes = []; // server notes to attach to the next caller turn
@@ -195,7 +228,23 @@ export class CallSession {
     this.timer = setTimeout(() => this.#timeLimit(), MAX_CALL_SECONDS * 1000);
     this.silence = null;
     this.silentChecks = 0;
-    this.#armSilence(WELCOME_GREETING);
+    this.#armSilence(opening);
+  }
+
+  /** The alert fired during the call (the demo line stages its incident as the call connects). */
+  announceAlert(incident) {
+    if (this.alerted || this.closed || this.ending) return;
+    this.alerted = true;
+    const idle = (!this.turn || this.turn.done) && this.history.at(-1)?.role !== "user";
+    if (!idle) {
+      this.notes.push(`The alert has just fired: ${JSON.stringify(incident)} Tell the caller now, in one sentence, and offer the briefing.`);
+      return;
+    }
+    const line = alertLine(incident);
+    this.speak(line, true);
+    this.emit({ type: "agent", text: line });
+    this.history.push({ role: "user", content: [note("The alert fired. The phone system spoke your next line for you.")] }, { role: "assistant", content: line });
+    this.#armSilence(line);
   }
 
   // Conversation Relay does not report silence, so time it here: nudge once, then hang up.
@@ -311,7 +360,7 @@ export class CallSession {
 
     const said = correctTranscript(text.replace(/[<>]/g, " ").trim());
     this.emit({ type: "caller", text: said });
-    this.#resolvePending(said);
+    await this.#resolvePending(said);
 
     if (this.watching && Date.now() - (this.lastReadingAt || 0) > 3000) {
       const age = this.lastReadingAt ? `${Math.round((Date.now() - this.lastReadingAt) / 1000)} seconds old` : "not taken since the action ran";
@@ -340,7 +389,7 @@ export class CallSession {
   }
 
   // Deterministic gate: only an explicit yes from the caller executes a pending action.
-  #resolvePending(said) {
+  async #resolvePending(said) {
     const p = this.pending;
     if (!p) return;
     const no = NO.test(said) && !YES.test(said);
@@ -353,8 +402,13 @@ export class CallSession {
     }
     const yes = isClearYes(said);
     if (yes) {
-      const result = GUARDED_ACTIONS[p.action].execute(this.world, p.args, Date.now());
       this.pending = null;
+      const result = await GUARDED_ACTIONS[p.action].execute(this.world, p.args);
+      if (!result.executed) {
+        this.emit({ type: "error", message: `${p.description} failed: ${result.error}` });
+        this.notes.push(`The caller said yes, but the action FAILED and nothing changed: ${p.description}. Reason: ${result.error} Tell the caller plainly.`);
+        return;
+      }
       this.emit({ type: "action", description: p.description, result });
       this.watching = p.args.service;
       this.lastReadingAt = Date.now(); // nothing to re-check in the first seconds after it ran
@@ -404,7 +458,7 @@ export class CallSession {
             max_tokens: 1024,
             thinking: { type: THINKING },
             output_config: { effort: EFFORT },
-            system: [{ type: "text", text: SYSTEM_PROMPT, cache_control: { type: "ephemeral" } }],
+            system: this.system,
             tools: TOOLS.map((t) => ({ ...t, strict: true })),
             messages: this.history,
           },
@@ -440,11 +494,13 @@ export class CallSession {
           break;
         }
         this.history.push({ role: "assistant", content: message.content });
-        const results = toolUses.map((t) => {
-          const output = this.#runTool(t.name, t.input || {});
-          this.emit({ type: "tool", name: t.name, input: t.input, output });
-          return { type: "tool_result", tool_use_id: t.id, content: JSON.stringify(output), is_error: Boolean(output?.error) };
-        });
+        const results = await Promise.all(
+          toolUses.map(async (t) => {
+            const output = await this.#runTool(t.name, t.input || {});
+            this.emit({ type: "tool", name: t.name, input: t.input, output });
+            return { type: "tool_result", tool_use_id: t.id, content: JSON.stringify(output), is_error: Boolean(output?.error) };
+          }),
+        );
         this.history.push({ role: "user", content: results });
         if (signal.aborted) break;
         // The confirmation wording comes from code, not the model: same words every time, and no second model round trip.
@@ -501,13 +557,14 @@ export class CallSession {
     // Otherwise the unanswered caller turn stays last and the next utterance is appended to it.
   }
 
-  #runTool(name, input) {
+  async #runTool(name, input) {
     const now = Date.now();
     switch (name) {
       case "get_incident_summary":
-        return getIncidentSummary(this.world, now);
+        return getIncidentSummary(this.world);
       case "get_service_status": {
-        const status = getServiceStatus(this.world, input, now);
+        const status = await getServiceStatus(this.world, input);
+        if (status.error) return status;
         if (input.service === this.watching) {
           this.lastReadingAt = now;
           if (status.health === "healthy") this.watching = null; // recovered: nothing left to keep re-checking
@@ -518,9 +575,9 @@ export class CallSession {
         return status;
       }
       case "get_recent_deploys":
-        return getRecentDeploys(this.world, input, now);
+        return getRecentDeploys(this.world, input);
       case "search_logs":
-        return searchLogs(this.world, input, now);
+        return searchLogs(this.world, input);
       case "acknowledge_incident":
         return acknowledgeIncident(this.world, { engineer: "on-call engineer (by phone)" }, now);
       case "post_status_update":
@@ -530,9 +587,9 @@ export class CallSession {
       case "request_action": {
         const def = GUARDED_ACTIONS[input.action];
         if (!def) return { error: `Unknown action "${input.action}".` };
-        const invalid = def.validate(this.world, input);
-        if (invalid) return invalid;
-        const description = def.describe(this.world, input);
+        const prepared = await def.prepare(this.world, input);
+        if (prepared.error) return prepared;
+        const { description } = prepared;
         this.pending = { action: input.action, args: input, description, turnsLeft: 2 };
         this.emit({ type: "action_pending", description });
         return {

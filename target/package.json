@@ -1,0 +1,10 @@
+{
+  "name": "oncall-agent-target",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "The environment the on-call voice agent operates: real services as replicas, real traffic, a small operations API.",
+  "license": "MIT",
+  "engines": { "node": ">=22" },
+  "scripts": { "start": "node src/main.js" }
+}

@@ -5,8 +5,10 @@ import twilio from "twilio";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { CallSession, WELCOME_GREETING } from "./agent.js";
-import { snapshot, callSummary } from "./world.js";
+import { setTimeout as sleep } from "node:timers/promises";
+import { CallSession, openingLine } from "./agent.js";
+import { createWorld, snapshot, callSummary } from "./world.js";
+import { startOps, ops } from "./ops.js";
 import { STT_PROFILES, DEFAULT_STT, TEST_SENTENCES, DICTATION_GREETING, DictationSession, saveResult, loadResults } from "./stt.js";
 
 const PORT = Number(process.env.PORT || 8080);
@@ -25,10 +27,6 @@ const PAGE_COOLDOWN_SECONDS = Number(process.env.PAGE_COOLDOWN_SECONDS || 60);
 const MAX_CALL_SECONDS = Number(process.env.MAX_CALL_SECONDS || 600);
 const MAX_MINUTES_PER_DAY = Number(process.env.MAX_MINUTES_PER_DAY || 60);
 const MAX_CALLS_PER_CALLER = Number(process.env.MAX_CALLS_PER_CALLER || 6);
-const OUTBOUND_GREETING =
-  "Hi, this is your AI on-call assistant, calling because an incident just opened. Heads up, this call may be transcribed. " +
-  "Incident twenty forty-one: checkout API is failing about eighteen percent of requests. " +
-  "Want the full briefing, or should I acknowledge it first?";
 const SMS_SUMMARY = (process.env.SMS_SUMMARY || "on") !== "off";
 const mask = (n) => n.slice(0, 3) + "•".repeat(Math.max(0, n.length - 5)) + n.slice(-2);
 const rest = twilio(process.env.TWILIO_API_KEY, process.env.TWILIO_API_SECRET, { accountSid: process.env.TWILIO_ACCOUNT_SID });
@@ -38,7 +36,7 @@ if (!DOMAIN) {
   process.exit(1);
 }
 
-const HINTS = "give me the briefing, what do the logs say, check the logs, roll it back, did it work, acknowledge, escalate, checkout API, payments gateway, inventory service, rollback, replicas, incident, error rate, deploy";
+const HINTS = "give me the briefing, what do the logs say, check the logs, roll it back, did it work, acknowledge, escalate, checkout API, payments gateway, rollback, replicas, incident, error rate, deploy";
 
 // Prefix every log line with wall-clock time so gaps in a call can be read off the log.
 for (const level of ["log", "warn", "error"]) {
@@ -104,7 +102,7 @@ const PHONE_CHANNEL = "phone"; // calls that arrive over the phone number
 const watchers = new Map(); // channel -> Set<reply.raw>
 const replay = new Map(); // channel -> { events, state }: the current call, for tabs that open mid-call
 function publish(channel, event) {
-  if (event.type === "call_started") replay.set(channel, { events: [], state: null });
+  if (event.type === "staged" || (event.type === "call_started" && !replay.has(channel))) replay.set(channel, { events: [], state: null });
   const kept = replay.get(channel);
   if (kept) {
     if (event.type === "state") kept.state = event;
@@ -114,6 +112,37 @@ function publish(channel, event) {
   if (!subs) return;
   const line = `data: ${JSON.stringify(event)}\n\n`;
   for (const res of subs) res.write(line);
+}
+
+// ---- Environments: every call works in its own leased environment of the target system (see target/). ----
+const staged = new Map(); // CallSid or viewId -> entry
+async function stage(key, channel) {
+  const holder = `call-${key.slice(-10)}`;
+  const lease = await ops.lease(holder, { minutes: Math.ceil(MAX_CALL_SECONDS / 60) + 3 });
+  if (lease.error) return lease;
+  const entry = { keys: [key], env: lease.env, holder, world: createWorld(lease.env, lease), channel, session: null, state: null, gone: false };
+  entry.state = await snapshot(entry.world);
+  entry.ticker = setInterval(async () => {
+    const state = await snapshot(entry.world);
+    if (entry.gone) return;
+    entry.state = state;
+    publish(entry.channel, { type: "state", state });
+    if (state.incident.open_incident) entry.session?.announceAlert(state.incident);
+  }, 1000);
+  // Safety net for a call that never connects (hung up while ringing, or the alert never fired).
+  // The environment also expires the lease on its side.
+  entry.expiry = setTimeout(() => unstage(entry), 120_000);
+  staged.set(key, entry);
+  console.log(`[env] ${lease.env} leased for ${holder}; faulty release rolling out`);
+  return entry;
+}
+function unstage(entry) {
+  if (!entry || entry.gone) return;
+  entry.gone = true;
+  clearInterval(entry.ticker);
+  clearTimeout(entry.expiry);
+  for (const key of entry.keys) staged.delete(key);
+  ops.release(entry.env, entry.holder).then(() => console.log(`[env] ${entry.env} released by ${entry.holder}`));
 }
 
 fastify.get("/health", async () => ({ ok: true }));
@@ -171,11 +200,35 @@ fastify.post("/api/page", async (req, reply) => {
   pagesToday++;
   lastPaged.set(to, Date.now());
   const viewId = randomBytes(12).toString("hex");
+  const entry = await stage(viewId, viewId);
+  if (entry.error) {
+    lastPaged.delete(to);
+    return reply.code(entry.unreachable ? 502 : 429).send({ error: entry.unreachable ? "The demo environment is not reachable right now." : "All demo environments are in use. Try again in a few minutes." });
+  }
+  const twimlUrl = `https://${DOMAIN}/twiml?viewId=${viewId}${STT_PROFILES[req.body?.stt] ? `&stt=${req.body.stt}` : ""}${req.body?.mode === "dictation" ? "&mode=dictation" : ""}`;
+  pageWhenAlertFires(entry, to, viewId, twimlUrl).catch((err) => console.error("[page] failed:", err));
+  return { viewId, to: mask(to) };
+});
+
+// The faulty release is rolling out. Nothing is dialled until the alert rule really fires.
+async function pageWhenAlertFires(entry, to, viewId, twimlUrl) {
+  publish(viewId, { type: "staged", text: "Faulty release deployed to checkout-api. Waiting for the alert rule to fire.", state: entry.state });
+  const deadline = Date.now() + 60_000;
+  while (!entry.gone && !entry.state.incident.open_incident && Date.now() < deadline) await sleep(250);
+  if (entry.gone) return;
+  if (!entry.state.incident.open_incident) {
+    publish(viewId, { type: "call_status", status: "failed", detail: "The alert did not fire within a minute, so nobody was paged." });
+    lastPaged.delete(to);
+    return unstage(entry);
+  }
+  const { incident } = entry.state;
+  console.log(`[page] ${incident.incident_id} fired at ${incident.current_error_rate_percent}% errors; calling ${mask(to)}`);
+  publish(viewId, { type: "alert", incident, to: mask(to) });
   try {
     const call = await rest.calls.create({
       to,
       from: process.env.TWILIO_PHONE_NUMBER,
-      url: `https://${DOMAIN}/twiml?viewId=${viewId}${STT_PROFILES[req.body?.stt] ? `&stt=${req.body.stt}` : ""}${req.body?.mode === "dictation" ? "&mode=dictation" : ""}`,
+      url: twimlUrl,
       method: "POST",
       timeout: 30, // seconds of ringing before giving up
       timeLimit: MAX_CALL_SECONDS + 30, // hard stop on Twilio's side even if this server dies
@@ -184,13 +237,13 @@ fastify.post("/api/page", async (req, reply) => {
       statusCallbackMethod: "POST",
     });
     console.log(`[page] calling ${mask(to)} as ${call.sid}`);
-    return { viewId, to: mask(to) };
   } catch (err) {
     console.error(`[page] could not call ${mask(to)}: ${err.message}`);
     lastPaged.delete(to);
-    return reply.code(502).send({ error: `Twilio refused the call: ${err.message}` });
+    publish(viewId, { type: "call_status", status: "failed", detail: `Twilio refused the call: ${err.message}` });
+    unstage(entry);
   }
-});
+}
 
 // Twilio usage trigger: account spend crossed a threshold. Pause the line for the day and tell the owner.
 fastify.post("/usage-alert", async (req, reply) => {
@@ -212,6 +265,9 @@ fastify.post("/call-status", async (req, reply) => {
   const { CallSid, CallStatus, CallDuration } = req.body || {};
   console.log(`[page] ${CallSid} ${CallStatus}${CallDuration ? ` ${CallDuration}s` : ""}`);
   if (/^[a-f0-9]{24}$/.test(req.query.viewId || "")) publish(req.query.viewId, { type: "call_status", status: CallStatus });
+  // Nobody picked up, or the call ended before the voice session began: give the environment back.
+  const entry = staged.get(req.query.viewId);
+  if (entry && !entry.session && ["no-answer", "busy", "failed", "canceled", "completed"].includes(CallStatus)) unstage(entry);
   reply.code(204).send();
 });
 
@@ -259,10 +315,33 @@ fastify.post("/twiml", async (req, reply) => {
   const opt = (name) => req.query?.[name] || req.body?.[name] || "";
   const stt = STT_PROFILES[opt("stt")] ? opt("stt") : DEFAULT_STT;
   const dictation = opt("mode") === "dictation";
+  const wanted = opt("viewId");
+  const viewId = /^[a-f0-9]{24}$/.test(wanted) ? wanted : PHONE_CHANNEL;
+  const callSid = String(req.body?.CallSid || "");
+  let opening = DICTATION_GREETING;
+  if (!dictation) {
+    // An outbound page already holds an environment whose alert fired. Anyone calling in gets one now:
+    // the faulty release starts rolling out as the call connects.
+    let entry = staged.get(viewId);
+    if (!entry) {
+      entry = await stage(callSid, viewId);
+      if (!entry.error) publish(viewId, { type: "staged", text: "Call connected. Faulty release deployed to checkout-api; the agent will announce the alert when it fires.", state: entry.state });
+    }
+    if (entry.error) {
+      console.log(`[call] ${callSid} refused: ${entry.error}`);
+      response.say(entry.unreachable ? "The demo environment is not reachable right now. Please try again in a minute." : "All demo lines are in use right now. Please try again in a few minutes.");
+      response.hangup();
+      return reply.type("text/xml").send(response.toString());
+    }
+    if (!entry.keys.includes(callSid)) entry.keys.push(callSid);
+    staged.set(callSid, entry);
+    entry.openedWithIncident = Boolean(entry.state.incident.open_incident);
+    opening = entry.opening = openingLine(entry.state.incident, { outbound });
+  }
   const connect = response.connect({ action: `https://${DOMAIN}/connect-action` });
   const relay = {
     url: `wss://${DOMAIN}/ws`,
-    welcomeGreeting: dictation ? DICTATION_GREETING : outbound ? OUTBOUND_GREETING : WELCOME_GREETING,
+    welcomeGreeting: opening,
     ...STT_PROFILES[stt],
     language: "en-US",
     hints: HINTS,
@@ -279,8 +358,6 @@ fastify.post("/twiml", async (req, reply) => {
   // Browser calls carry the id of the tab that placed them, so that tab can watch the call.
   relayNoun.parameter({ name: "stt", value: stt });
   if (dictation) relayNoun.parameter({ name: "mode", value: "dictation" });
-  const wanted = opt("viewId");
-  const viewId = /^[a-f0-9]{24}$/.test(wanted) ? wanted : PHONE_CHANNEL;
   relayNoun.parameter({ name: "viewId", value: viewId });
   console.log(`[call] ${req.body?.CallSid} ${outbound ? `to ${mask(req.body?.To || "")}` : `from ${req.body?.From}`} -> Conversation Relay (stt=${stt}${dictation ? ", speech test" : ""})`);
   reply.type("text/xml").send(response.toString());
@@ -306,7 +383,7 @@ fastify.register(async (app) => {
     }
     let session = null;
     let channel = PHONE_CHANNEL;
-    let ticker = null;
+    let entry = null; // the environment this call works in
     let dictation = false;
     const connectedAt = Date.now();
     let engineer = null; // the allow-listed number on this call, if any
@@ -342,9 +419,20 @@ fastify.register(async (app) => {
             active.add(session);
             break;
           }
+          entry = staged.get(msg.callSid);
+          if (!entry) {
+            console.error(`[relay] no environment staged for ${msg.callSid}`);
+            send({ type: "text", token: "Sorry, something went wrong setting up this call. Please try again.", last: true });
+            setTimeout(() => send({ type: "end", handoffData: JSON.stringify({ reason: "setup_failed" }) }), 5000);
+            break;
+          }
           session = new CallSession({
             callSid: msg.callSid,
             from: msg.from,
+            world: entry.world,
+            opening: entry.opening,
+            alerted: entry.openedWithIncident,
+            recap: Boolean(SMS_SUMMARY && engineer),
             speak: (token, last) => {
               send({ type: "text", token, last });
               if (token && promptAt) {
@@ -359,9 +447,11 @@ fastify.register(async (app) => {
               publish(channel, e);
             },
           });
+          entry.session = session;
+          clearTimeout(entry.expiry);
+          entry.expiry = setTimeout(() => unstage(entry), (MAX_CALL_SECONDS + 120) * 1000);
           active.add(session);
-          publish(channel, { type: "call_started", greeting: msg.direction === "outbound-api" ? OUTBOUND_GREETING : WELCOME_GREETING, state: snapshot(session.world) });
-          ticker = setInterval(() => publish(channel, { type: "state", state: snapshot(session.world) }), 1000);
+          publish(channel, { type: "call_started", greeting: entry.opening, state: entry.state });
           break;
         case "prompt":
           if (msg.last === false) break; // partial transcript
@@ -381,7 +471,6 @@ fastify.register(async (app) => {
 
     ws.on("close", () => {
       console.log(`[relay] closed ${session?.callSid ?? ""}`);
-      clearInterval(ticker);
       if (session) recordCallSeconds(connectedAt);
       if (session && dictation) {
         active.delete(session);
@@ -391,21 +480,22 @@ fastify.register(async (app) => {
         publish(channel, { type: "stt_result", result });
       } else if (session) {
         active.delete(session);
-        publish(channel, { type: "call_ended", state: snapshot(session.world) });
+        publish(channel, { type: "call_ended", state: entry.state });
+        const done = () => {
+          unstage(entry);
+          if (channel !== PHONE_CHANNEL) replay.delete(channel);
+        };
         // Text the engineer a recap they can read later. Only to an allow-listed number, and only if they took part.
         if (SMS_SUMMARY && engineer && session.history.length > 0) {
-          const body = callSummary(session.world);
-          rest.messages
-            .create({ to: engineer, from: process.env.TWILIO_PHONE_NUMBER, body })
+          callSummary(session.world)
+            .then((body) => rest.messages.create({ to: engineer, from: process.env.TWILIO_PHONE_NUMBER, body }))
             .then((m) => {
-              console.log(`[sms] summary to ${mask(engineer)} ${m.sid}: ${body}`);
-              publish(channel, { type: "sms", to: mask(engineer), body });
+              console.log(`[sms] summary to ${mask(engineer)} ${m.sid}: ${m.body}`);
+              publish(channel, { type: "sms", to: mask(engineer), body: m.body });
             })
             .catch((err) => console.error(`[sms] could not send summary: ${err.message}`))
-            .finally(() => {
-              if (channel !== PHONE_CHANNEL) replay.delete(channel);
-            });
-        } else if (channel !== PHONE_CHANNEL) replay.delete(channel);
+            .finally(done);
+        } else done();
       }
       session?.close();
     });
@@ -435,5 +525,6 @@ function logEvent(callSid, e) {
   }
 }
 
+console.log(`Operations API: ${await startOps()}`);
 await fastify.listen({ port: PORT, host: "0.0.0.0" });
 console.log(`Listening on :${PORT}. Voice webhook: https://${DOMAIN}/twiml`);

@@ -8,17 +8,17 @@ Built for the Twilio Voice AI Hackathon (Track 1, Voice AI Agent) on **Twilio Co
 
 A page at 3 a.m. gives the engineer a link. Before they can decide anything they have to find a laptop, sign in, and open dashboards, logs and the deploy history. This agent turns that into a two-minute phone call that works from bed or from a car:
 
-> **Agent:** Hi, this is your AI on-call assistant, calling because an incident just opened. Checkout API is failing about eighteen percent of requests. Want the full briefing, or should I acknowledge it first?
+> **Agent:** Hi, this is your AI on-call assistant, calling because an alert just fired. Incident twenty forty-one: checkout API is failing about eight percent of requests. Want the full briefing, or should I acknowledge it first?
 > **Engineer:** Give me the briefing.
-> **Agent:** Checkout API is failing about eighteen percent of checkout attempts. The likely cause is version two point thirty-one, deployed fourteen minutes ago, which moved the payment-token cache in-process. I'd suggest rolling back to two point thirty point four.
+> **Agent:** Checkout API is failing about eight percent of attempts. It started right after two point thirty-one went out, which caches payment sessions in process, and replicas have crashed four times. I'd suggest rolling back to two point thirty point four.
 > **Engineer:** Roll it back.
 > **Agent:** Okay. This will roll back checkout API from two point thirty-one to two point thirty point four. Say yes to run it, or no to cancel.
 > **Engineer:** Yes.
-> **Agent:** The rollback ran, and pods are being replaced now.
+> **Agent:** The rollback is running now, and I'll report back once the error rate settles.
 > *(the engineer waits)*
-> **Agent:** It worked. Checkout API is healthy, with the error rate down to about point three percent.
+> **Agent:** The rollback worked. Checkout API is healthy on two point thirty point four, with zero percent errors and all three replicas ready.
 
-The incident in this repository is simulated (`src/world.js`) and resets on every call, so anyone can try the full flow, including the rollback, without touching a real system.
+That transcript is from a real run, and none of its numbers are canned. The agent works on a real running system (`target/`): a small checkout service taking synthetic customer traffic. When a call starts, a release with a genuine memory leak is deployed to it. Its replicas really run out of memory and crash, requests really fail, an alert rule really fires, and the rollback the engineer approves really redeploys the earlier release, one replica at a time. Each call gets its own environment, so anyone can try the whole flow without affecting anyone else. The only fiction is the names of the people on the team.
 
 ## How it works
 
@@ -27,17 +27,22 @@ flowchart LR
     phone["Engineer's phone"]
     browser["Browser page<br/>(Twilio Voice SDK)"]
     subgraph Twilio
-        voice["Programmable Voice<br/>number · TwiML App · outbound call"]
+        voice["Programmable Voice<br/>number · TwiML App · outbound call · SMS"]
         relay["Conversation Relay<br/>speech-to-text · text-to-speech · barge-in"]
     end
-    subgraph Server["Node.js server (Fastify)"]
+    subgraph Server["Agent server (Node.js, Fastify)"]
         http["/twiml · /api/page · /api/token"]
         ws["/ws  (one session per call)"]
         gate["Confirmation gate<br/>(code, not the model)"]
-        world["Simulated production<br/>metrics · logs · deploys"]
+        dash["Live dashboard<br/>(server-sent events)"]
     end
     claude["Claude<br/>(streaming, tool use)"]
-    dash["Live dashboard<br/>(server-sent events)"]
+    subgraph Target["Target environment (separate private app)"]
+        opsapi["Operations API<br/>status · logs · deploys · rollback"]
+        svc["checkout-api replicas<br/>payments-gateway"]
+        traffic["Synthetic customer traffic"]
+        alert["Alert rule<br/>error rate above 2%"]
+    end
 
     phone <--> voice
     browser <--> voice
@@ -46,17 +51,33 @@ flowchart LR
     voice <--> relay
     relay <-- "WebSocket: transcript in, text tokens out" --> ws
     ws <--> claude
-    claude -- "tool calls" --> world
+    claude -- "read-only tool calls" --> opsapi
     claude -- "request_action" --> gate
-    gate -- "runs only after a heard read-back and a clear yes" --> world
+    gate -- "only after a heard read-back and a clear yes" --> opsapi
+    opsapi --> svc
+    traffic --> svc
+    svc --> alert
+    alert -- "fires: page the engineer" --> http
     ws --> dash
 ```
 
-1. A call reaches the server three ways: someone dials the number, someone uses the browser page, or the server pages an allow-listed number with the Twilio REST API.
+1. A call starts one of three ways. **Trigger the incident** on the page deploys the faulty release and, once the alert rule fires (about fifteen seconds later), the server phones an allow-listed number with the Twilio REST API. Or someone dials the number, or calls from the browser page; then the faulty release goes out as the call connects and the agent announces the alert when it fires.
 2. Twilio asks `/twiml` what to do. The answer connects the call to Conversation Relay and points it at the server's WebSocket.
 3. Conversation Relay does the audio. It sends each finished caller utterance as text and speaks whatever text the server streams back.
-4. The server streams Claude's reply token by token, so speech starts while the model is still writing. Claude reads the incident through tools: incident summary, service status, deploy history, log search.
-5. Safe actions (acknowledge, post a status update, page someone) run immediately. Rollback, restart and scale go through the confirmation gate below.
+4. The server streams Claude's reply token by token, so speech starts while the model is still writing. Claude reads the system through tools backed by the target's operations API: incident summary, service status, deploy history, log search.
+5. Safe actions (acknowledge, post a status update, page someone) run immediately. Rollback, restart and scale go through the confirmation gate below, and then change the running system for real.
+
+### The target environment
+
+`target/` is a separate app with no public address. For each environment it runs:
+
+- **checkout-api** as three replicas and **payments-gateway** as one. A replica is a worker thread with a 24 MB heap limit running one release of the service's code (`target/releases/<service>/<version>/handler.js`).
+- **A router** that spreads requests over the replicas it believes are healthy and re-checks them every two seconds, so for a moment after a replica dies, requests still go to it and fail, as they would behind a real load balancer.
+- **Synthetic customers** sending checkout requests over HTTP.
+- **Metrics** computed from what the router saw in the last twenty seconds, **logs** collected from the replicas and the router, and **an alert rule** (checkout error rate above 2% for five seconds).
+- **An operations API**: status, logs, deploy history, rolling deploy of any release, rollback, restart, scale.
+
+`checkout-api` v2.31.0 caches whole payment sessions keyed by cart and never evicts them. Under traffic each replica fills its heap in a few seconds, Node terminates it with `ERR_WORKER_OUT_OF_MEMORY`, it is restarted, and the cycle repeats. That crash loop is the incident. Restarting or scaling helps as much as it would in real life, which is not much; rolling back to v2.30.4 fixes it.
 
 ## How Twilio is used
 
@@ -80,6 +101,8 @@ This came from a real failure during testing: a caller spoke over the read-back,
 
 **Only what was heard is remembered.** When the caller interrupts, generation stops and the conversation history keeps only the words that were actually played, so the agent never assumes the caller heard something they cut off.
 
+**Nothing the agent says is scripted to be true.** There is no table of "broken" and "fixed" numbers. Error rates, memory, crash counts and log lines are measured from the running target, so they differ on every call, and the agent's recommendation has to follow from what it reads. If the caller asks for a restart instead of a rollback, the restart really happens and the errors really come back.
+
 **Answers come from lookups, not memory.** The model knows nothing about the system except what tools return. Metrics move within seconds, so the server tells the model when its last reading is out of date, and after an approved action it re-checks on its own and reports the result if the caller is quietly waiting.
 
 **Written for the ear.** Replies are one or two sentences; the briefing is three. Version strings and service names are converted to speakable words in code (`v2.30.4` becomes "two point thirty point four"), and speech is released on word boundaries so a token split never breaks a number.
@@ -92,13 +115,15 @@ This came from a real failure during testing: a caller spoke over the read-back,
 
 - Browser: open the hosted page, enter the access code, press **Call from this browser**.
 - Phone: dial the project number. Open the page with `?watch=phone` to follow the call live.
-- Outbound: press **Trigger the incident** and the agent phones the configured on-call number.
+- Outbound: press **Trigger the incident**. The faulty release is deployed, and when the alert fires the agent phones the configured on-call number.
+
+On a call you place yourself, the agent first says the faulty release is going out and then announces the alert a few seconds later; you can talk to it in the meantime.
 
 The hosted address, phone number and access code are in the Devpost submission.
 
 Things to say: "Give me the briefing." · "What do the logs say?" · "Who deployed it?" · "Acknowledge the incident." · "Roll it back." then "Yes." · "Did it work?" · "Post an update to the channel." · "That's all, thanks."
 
-Things to try on purpose: cut in while it talks; say "No" at the confirmation; ask "Is that safe?" instead of answering yes or no; ask it to tell the channel you rolled back before you did.
+Things to try on purpose: cut in while it talks; say "No" at the confirmation; ask "Is that safe?" instead of answering yes or no; ask for a restart instead of a rollback and then ask whether it helped; ask whether the payments gateway is the problem.
 
 ## Run it yourself
 
@@ -112,6 +137,8 @@ cp .env.example .env    # then fill it in
 npm run chat            # talk to the agent in text, no Twilio needed
 npm start               # the voice server on :8080
 ```
+
+Without `OPS_URL`, the server starts the target environment inside its own process, so one command runs everything. To run the target separately, as the hosted version does: `cd target && npm start`, then set `OPS_URL=http://localhost:8090`.
 
 Twilio setup:
 
@@ -135,9 +162,10 @@ Settings (`.env`):
 | `STT_PROFILE` | Speech recognizer. Defaults to `deepgram-nova-3` |
 | `MAX_CALL_SECONDS`, `MAX_CONCURRENT_CALLS`, `MAX_CALLS_PER_DAY`, `MAX_CALLS_PER_CALLER`, `MAX_MINUTES_PER_DAY`, `MAX_PAGES_PER_DAY`, `PAGE_COOLDOWN_SECONDS` | Spend limits |
 | `SIGNATURE_MODE` | `enforce` (default) or `warn` |
+| `OPS_URL`, `OPS_TOKEN` | Address and bearer token of a separately deployed target environment. Leave `OPS_URL` empty to run it in-process |
 | `SMS_SUMMARY` | `on` (default) texts the recap to the allow-listed number that was on the call; `off` disables it |
 
-Deployment: `fly.toml` and the `Dockerfile` run the server as a single always-on machine on Fly.io. Call state is kept in memory, so run exactly one instance.
+Deployment: two Fly.io apps. `fly.toml` and the `Dockerfile` run the agent server as a single always-on machine; call state is kept in memory, so run exactly one instance. `target/fly.toml` runs the target environment as a private app that the agent reaches over Fly's private network.
 
 ## Repository layout
 
@@ -145,7 +173,11 @@ Deployment: `fly.toml` and the `Dockerfile` run the server as a single always-on
 |---|---|
 | `src/server.js` | HTTP routes, TwiML, the Conversation Relay WebSocket, signature validation, limits, live events |
 | `src/agent.js` | One call: the Claude streaming loop, tools, confirmation gate, interruption and silence handling |
-| `src/world.js` | The simulated incident: services, metrics that recover over time, logs, deploys, actions |
+| `src/world.js` | What one call works with: its leased environment, the incident record, and the tools and guarded actions built on the operations API |
+| `src/ops.js` | Client for the target's operations API |
+| `target/src/main.js` | The target environment: replicas, router, traffic, metrics, logs, alert rule, rolling deploys, operations API |
+| `target/src/replica.js` | One replica: a worker thread running one release |
+| `target/releases/` | The service code, one directory per release, including the leaking `checkout-api` v2.31.0 |
 | `src/stt.js` | Speech recognizer profiles and a read-aloud test that scores them |
 | `public/index.html` | Call page and live dashboard |
 | `public/stt.html` | Speech recognition comparison page |
@@ -166,7 +198,9 @@ A single run each is a small sample; it was enough to keep the default.
 
 ## Limits
 
-- The production environment is simulated. Connecting real monitoring and deploy tools means replacing the functions in `src/world.js`.
+- The target is a real running system but a small one built for this project: replicas are worker threads rather than containers, and the traffic is synthetic. Pointing the agent at Kubernetes, a metrics store and a pager means replacing the functions in `src/world.js`, which are the only place that knows about the operations API.
+- The incident record (acknowledgement, status updates, pages to other people) lives in the call's memory; it is not sent to a real pager or chat tool.
+- An inbound call waits about fifteen seconds for the alert, because the incident starts when the call does.
 - English only.
 - One server instance; a restart drops calls in progress.
 - The outbound call does not detect voicemail. It speaks the greeting, waits, and hangs up on silence.

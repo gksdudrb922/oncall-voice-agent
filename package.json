@@ -11,7 +11,8 @@
   "scripts": {
     "start": "node --env-file=.env src/server.js",
     "dev": "node --env-file=.env --watch src/server.js",
-    "chat": "node --env-file=.env scripts/chat.js"
+    "chat": "node --env-file=.env scripts/chat.js",
+    "target": "node target/src/main.js"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.19.0",

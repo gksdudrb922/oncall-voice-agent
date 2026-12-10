@@ -84,7 +84,7 @@
 <body>
 <header>
   <h1>On-call voice agent</h1>
-  <p>A phone agent that briefs the on-call engineer and acts on what they say. The incident below is simulated and resets on every call.</p>
+  <p>A phone agent that briefs the on-call engineer and acts on what they say. Each call gets its own environment of a real test service: a release with a memory leak is deployed, real replicas crash, and a rollback really redeploys the earlier release.</p>
 </header>
 <main>
   <div class="col">
@@ -119,10 +119,10 @@
     <section>
       <h2>Incident</h2>
       <div class="inc">
-        <span class="id" id="incId">INC-2041</span>
+        <span class="id" id="incId">No call yet</span>
         <span class="badge bad" id="incSev">SEV2</span>
         <span class="badge" id="incStatus">waiting for a call</span>
-        <p class="title" id="incTitle">checkout-api 5xx error rate above threshold</p>
+        <p class="title" id="incTitle">Alert rule: checkout-api error rate above 2 percent</p>
         <p class="impact" id="incImpact">Start a call to load the live incident.</p>
       </div>
     </section>
@@ -189,13 +189,23 @@ function tone(pct) { return pct >= 5 ? "bad" : pct >= 2 ? "warn" : "good"; }
 
 function render(state) {
   const inc = state.incident;
-  $("incId").textContent = inc.incident_id;
-  $("incSev").textContent = inc.severity;
-  $("incTitle").textContent = inc.title;
-  $("incImpact").textContent = inc.customer_impact + ` Open for ${inc.open_for_minutes} min.` + (inc.escalated_to ? ` Paged: ${inc.escalated_to}.` : "");
   const st = $("incStatus");
-  st.textContent = inc.acknowledged_by ? "acknowledged" : "unacknowledged";
-  st.className = "badge " + (inc.acknowledged_by ? "good" : "warn");
+  if (inc.open_incident) {
+    $("incId").textContent = inc.incident_id;
+    $("incSev").textContent = inc.severity;
+    $("incSev").hidden = false;
+    $("incTitle").textContent = inc.title;
+    $("incImpact").textContent = inc.customer_impact + (inc.alert_state === "resolved" ? " Alert resolved." : ` Alert firing for ${inc.open_for}.`) + (inc.escalated_to ? ` Paged: ${inc.escalated_to}.` : "");
+    st.textContent = inc.acknowledged_by ? "acknowledged" : "unacknowledged";
+    st.className = "badge " + (inc.acknowledged_by ? "good" : "warn");
+  } else {
+    $("incId").textContent = "No alert yet";
+    $("incSev").hidden = true;
+    $("incTitle").textContent = "Alert rule: checkout-api error rate above 2 percent";
+    $("incImpact").textContent = `Last deploy: ${inc.last_deploy}.`;
+    st.textContent = "watching";
+    st.className = "badge";
+  }
 
   const c = state.services.find((s) => s.service === "checkout-api");
   const t = tone(c.error_rate_percent);
@@ -203,7 +213,7 @@ function render(state) {
   $("tP99").innerHTML = ""; $("tP99").append(c.p99_latency_ms.toLocaleString("en-US"), el("small", "", "ms")); $("tP99").className = "v " + (c.p99_latency_ms > 1000 ? "bad-t" : c.p99_latency_ms > 500 ? "warn-t" : "good-t");
   $("tMem").innerHTML = ""; $("tMem").append(String(c.memory_percent), el("small", "", "%")); $("tMem").className = "v " + (c.memory_percent > 85 ? "bad-t" : c.memory_percent > 70 ? "warn-t" : "good-t");
   $("tVer").textContent = c.version;
-  $("tRep").textContent = c.replicas + " replicas";
+  $("tRep").textContent = c.rollout || `${c.replicas_ready} of ${c.replicas} replicas ready`;
 
   $("svc").replaceChildren(...state.services.map((s) => {
     const tr = el("tr");
@@ -260,10 +270,18 @@ function drawSpark() {
 function onEvent(e) {
   switch (e.type) {
     case "call_started":
-      resetView();
       addLog(el("div", "msg agent", e.greeting));
       render(e.state);
       if (watchPhone) setStatus("Watching a live phone call.", "live");
+      break;
+    case "staged":
+      resetView();
+      addLog(el("div", "evt pend", e.text));
+      render(e.state);
+      break;
+    case "alert":
+      addLog(el("div", "evt act", `alert fired · ${e.incident.incident_id} · ${e.incident.current_error_rate_percent}% errors · paging ${e.to}`));
+      setStatus("Alert fired. Calling " + e.to + "…");
       break;
     case "state":
       render(e.state);
@@ -299,6 +317,7 @@ function onEvent(e) {
       if (paging) {
         const text = { ringing: "Ringing " + paging + "…", "in-progress": "On-call engineer answered. Listening in.", "no-answer": "No answer.", busy: "The line was busy.", failed: "The call failed.", canceled: "The call was cancelled." }[e.status];
         if (text) setStatus(text, e.status === "in-progress" ? "live" : e.status === "ringing" ? "" : "err");
+        if (e.detail) setStatus(e.detail, "err");
         if (["no-answer", "busy", "failed", "canceled", "completed"].includes(e.status)) { $("pageBtn").disabled = false; if (e.status === "completed") setStatus("Call ended.", ""); paging = null; }
       }
       break;
@@ -374,7 +393,7 @@ $("muteBtn").addEventListener("click", () => {
 });
 $("pageBtn").addEventListener("click", async () => {
   $("pageBtn").disabled = true;
-  setStatus("Placing the call…");
+  setStatus("Deploying the faulty release…");
   try {
     const res = await fetch("/api/page", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: $("code").value.trim() }) });
     const body = await res.json();
@@ -382,7 +401,7 @@ $("pageBtn").addEventListener("click", async () => {
     paging = body.to;
     resetView();
     watch(body.viewId);
-    setStatus("Calling " + body.to + "…");
+    setStatus("Faulty release is rolling out. The agent will call " + body.to + " when the alert fires.");
   } catch (err) {
     $("pageBtn").disabled = false;
     setStatus(err.message, "err");

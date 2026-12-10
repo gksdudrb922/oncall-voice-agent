@@ -1,0 +1,25 @@
+# The environment the voice agent operates. Private: no public address, reachable only from the agent
+# app over Fly's private network (http://oncall-agent-target.internal:8090), with a bearer token on top.
+app = "oncall-agent-target"
+primary_region = "iad"
+
+[env]
+  PORT = "8090"
+  ENV_COUNT = "2" # one environment per concurrent call
+
+[checks]
+  [checks.health]
+    port = 8090
+    type = "http"
+    method = "get"
+    path = "/health"
+    grace_period = "10s"
+    interval = "30s"
+    timeout = "5s"
+
+[[restart]]
+  policy = "always"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
