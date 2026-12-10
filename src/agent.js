@@ -508,9 +508,13 @@ export class CallSession {
         return getIncidentSummary(this.world, now);
       case "get_service_status": {
         const status = getServiceStatus(this.world, input, now);
-        if (input.service === this.watching) this.lastReadingAt = now;
+        if (input.service === this.watching) {
+          this.lastReadingAt = now;
+          if (status.health === "healthy") this.watching = null; // recovered: nothing left to keep re-checking
+        }
         // After an approved action, keep an unprompted re-check queued until the service is healthy again.
-        if (input.service === this.watching) this.followUp = status.health === "healthy" || this.followUps >= 4 ? null : input.service;
+        if (status.health === "healthy" && input.service === this.followUp) this.followUp = null;
+        else if (input.service === this.watching) this.followUp = this.followUps >= 4 ? null : input.service;
         return status;
       }
       case "get_recent_deploys":
