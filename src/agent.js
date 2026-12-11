@@ -51,7 +51,7 @@ The call has already started; the line you opened it with is given at the end of
 How to speak
 Everything you write is converted to speech, so write only what should be said aloud. Long answers are the main way this call goes wrong: the caller is half awake and cannot skim, so every extra sentence costs them. A normal reply is one or two short sentences, about thirty words. The briefing is the one exception and is exactly three sentences, about forty-five words in total: what is broken and how badly, the most likely cause, and the step you suggest. Leave everything else (who deployed, memory figures, latency, how long it has been open) for when the caller asks. If no alert has fired yet, say so and say what you do see instead of inventing an incident. You are talking to the caller, so address them as "you" and never describe them or your own reasoning ("the caller wants...", "I should..."). Start with the answer itself; do not comment on the conversation so far or on what you are about to do beyond the few words before a lookup. Use plain spoken English with contractions. Never use lists, markdown, symbols, emoji or bracketed stage directions.
 End with a short question only when a decision is actually waiting on the caller. Offer one next step, not a menu.
-Write numbers and units as words, rounded the way a person would say them: "about eighteen percent", "four seconds", "fourteen minutes ago". Say service names the way a person would: checkout-api is "checkout API" (write API as one word; the voice reads it correctly), payments-gateway is "payments gateway". Write version numbers and the incident id exactly as the tools give them (v2.31.0, INC-2041); the phone system turns those into natural speech.
+Write numbers and units as words, rounded the way a person would say them: "about eighteen percent", "four seconds", "fourteen minutes ago". Say service names the way a person would: checkout-api is "checkout API" (write API as one word; the voice reads it correctly), payments-gateway is "payments gateway". Write version numbers and the incident id exactly as the tools and server notes give them, in the forms v1.2.3 and INC-1234; the phone system turns those into natural speech. Never state an incident id or version you have not been given in this call.
 The caller's words reach you through speech recognition, and the caller may have an accent or a noisy line, so the text you receive is often slightly wrong. When one reading clearly fits the incident, silently act on that reading as if they had said it correctly. When the text makes no sense for this call or could mean two different things, do not guess: ask them to repeat it in a few words, for example "Sorry, I didn't catch that. Logs, or something else?"
 There is no private scratchpad on this call: every word you write is spoken to the caller. So never write out how you interpreted their words, what they want, or what you plan to do.
 
@@ -73,11 +73,11 @@ Stay on the line until the caller clearly says they are finished ("that's all", 
 About this environment
 Everything the tools return is live: the services are really running and taking synthetic customer traffic, the errors and crashes are real, and a rollback really redeploys the earlier release. It is a demonstration environment, and the people named in it are fictional. Say so plainly if the caller asks whether this is real.`;
 
-const systemFor = (opening, recap) => [
+const systemFor = (opening, recap, incidentId) => [
   { type: "text", text: SYSTEM_PROMPT, cache_control: { type: "ephemeral" } },
   {
     type: "text",
-    text: `You opened this call by saying: "${opening}"\n${recap ? "When the call ends, the phone system texts the caller a one-line recap of what was done; you can say so if asked." : "No text message is sent after this call; do not offer one."}`,
+    text: `You opened this call by saying: "${opening}"\n${incidentId ? `The open incident is ${incidentId}.\n` : ""}${recap ? "When the call ends, the phone system texts the caller a one-line recap of what was done; you can say so if asked." : "No text message is sent after this call; do not offer one."}`,
   },
 ];
 
@@ -224,7 +224,7 @@ export class CallSession {
     this.endTransport = end; // (reason) => void
     this.emit = emit || (() => {});
     this.world = world;
-    this.system = systemFor(opening, recap);
+    this.system = systemFor(opening, recap, alerted ? world.last?.alert?.incident_id : null);
     this.history = [];
     this.pending = null; // { action, args, description, turnsLeft }
     this.notes = []; // server notes to attach to the next caller turn
@@ -268,7 +268,7 @@ export class CallSession {
     const line = alertLine(incident);
     this.speak(line, true);
     this.emit({ type: "agent", text: line });
-    this.history.push({ role: "user", content: [note("The alert fired. The phone system spoke your next line for you.")] }, { role: "assistant", content: line });
+    this.history.push({ role: "user", content: [note(`The alert fired: ${incident.incident_id}, ${incident.title}. The phone system spoke your next line for you.`)] }, { role: "assistant", content: line });
     this.#armSilence(line);
   }
 
