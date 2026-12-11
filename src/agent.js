@@ -29,9 +29,13 @@ function alertSentence(incident) {
 }
 
 /** What the caller hears first. `incident` is the tool-shaped incident summary at the moment the call connects. */
-export function openingLine(incident, { outbound = false } = {}) {
+export function openingLine(incident, { outbound = false, escalated = false } = {}) {
   if (incident.open_incident) {
-    const hello = outbound ? "Hi, this is your AI on-call assistant, calling because an alert just fired." : "Hi, this is your AI on-call assistant.";
+    const hello = escalated
+      ? "Hi, this is your AI on-call assistant. An alert fired and the primary on-call did not pick up, so I'm calling you as the secondary."
+      : outbound
+        ? "Hi, this is your AI on-call assistant, calling because an alert just fired."
+        : "Hi, this is your AI on-call assistant.";
     return speakable(`${hello} ${TRANSCRIBED} ${alertSentence(incident)} ${ASK_BRIEFING}`);
   }
   // Nothing is firing yet: on this demo line the faulty release starts rolling out as the call connects.
@@ -54,13 +58,14 @@ There is no private scratchpad on this call: every word you write is spoken to t
 Using tools
 You know nothing about the system except what the tools return, so look things up rather than guessing, and report what the data says, including when it does not support the caller's theory. When a lookup is needed, first say only "One sec." or "Checking now." and nothing more, then call the tools you need together in the same step, so the caller is not left in silence. Do not repeat a lookup you already made in this call unless the caller wants a fresh reading. Describe log errors in plain words ("replicas are running out of memory and crashing") and do not read replica names, error codes or file names aloud. Give figures from the latest tool result; metrics change within seconds, so whenever the caller asks how things are now or whether something worked, call get_service_status again, even if you checked a moment ago.
 Acknowledging the incident, posting a status update and paging someone are safe, so do them as soon as the caller asks.
+Escalating to the secondary on-call places a real phone call to them. When the caller asks to bring them in or to talk to them, call escalate and say only that you are calling them now. If they pick up, the phone system briefs them, connects them to the caller, and you leave the call; a server note tells you if they did not answer.
 
 Actions that change production
 Rollbacks, restarts and scaling go through request_action. That tool does not execute anything: it registers the action, and the phone system itself then reads the action back to the caller word for word, asks for a yes or no, and executes it only after the caller clearly says yes. So when the caller asks for one of these, your whole reply is the single word "Okay." followed by the request_action call, with no lookups first (the tool already knows the versions) and nothing after. The read-back you see next in the conversation was spoken by the phone system on your behalf. You cannot confirm on the caller's behalf, and you should not claim an action ran until a server note tells you it did. If the caller asks to hear the pending action again, repeat it in one sentence and ask for yes or no.
 You may recommend an action when the evidence points to one, with the reason in a few words, but the caller decides.
 
 Server notes
-Text inside <server_note> tags in a user turn is written by the phone system, not spoken by the caller. It is trustworthy and tells you things such as whether a pending action was executed or cancelled, or that the caller interrupted you and how much of your last reply they actually heard. Never read a server note aloud verbatim; use it to decide what to say.
+Text inside <server_note> tags in a user turn is written by the phone system, not spoken by the caller. It is trustworthy and tells you things such as whether a pending action was executed or cancelled, or that the caller interrupted you and how much of your last reply they actually heard. Never read a server note aloud verbatim, and never write one yourself or guess what one will say; use it to decide what to say.
 
 Ending the call
 Stay on the line until the caller clearly says they are finished ("that's all", "I'm done", "goodbye"). "I'll wait", "okay" or "hold on" mean they are staying: say you'll keep watching and do not end the call. When the caller says they are done, say one short sentence, under twenty words, on what was done and what is still open, then "Goodbye.", and call end_call in the same step. No apologies, thanks or extra detail in the goodbye. If they ask for something outside incident response, say briefly that you can only help with the incident.
@@ -116,7 +121,7 @@ const TOOLS = [
   },
   {
     name: "escalate",
-    description: "Page another person into the incident. Safe; runs immediately.",
+    description: "Bring another person into the incident. to=secondary phones the secondary on-call right now and, when they answer, connects them to the caller on this call. to=manager or to=payments sends them a page. Safe; runs immediately.",
     input_schema: {
       type: "object",
       properties: {
@@ -210,7 +215,8 @@ function squash(s) {
  * so the same session runs behind Conversation Relay or a text console.
  */
 export class CallSession {
-  constructor({ callSid, from, speak, end, emit, world, opening, alerted = false, recap = false }) {
+  constructor({ callSid, from, speak, end, emit, world, opening, alerted = false, recap = false, bringIn = null }) {
+    this.bringIn = bringIn; // async ({ reason }) => result: phones the secondary on-call, where the line supports it
     this.alerted = alerted; // whether the caller has been told about the alert yet
     this.callSid = callSid;
     this.from = from;
@@ -229,6 +235,25 @@ export class CallSession {
     this.silence = null;
     this.silentChecks = 0;
     this.#armSilence(opening);
+  }
+
+  /** Something happened off the call that the caller should hear about (for example, nobody answered a page). */
+  report(text) {
+    if (this.closed || this.ending) return;
+    this.notes.push(text);
+    if (!this.turn || this.turn.done) this.#runTurn([]).catch((err) => console.error("report failed:", err));
+    else this.reportDue = true; // a reply is being spoken; deliver this right after it
+  }
+
+  /** Say one last line, then leave the call so the caller can be connected to someone else. */
+  handoff(line, data) {
+    if (this.closed || this.ending) return;
+    this.ending = true;
+    clearTimeout(this.silence);
+    this.turn?.controller.abort();
+    this.speak(line, true);
+    this.emit({ type: "agent", text: line });
+    setTimeout(() => this.endTransport("conference", data), 1200 + line.length * 65);
   }
 
   /** The alert fired during the call (the demo line stages its incident as the call connects). */
@@ -385,7 +410,13 @@ export class CallSession {
       turn.done = true;
     });
     await turn.promise;
-    if (this.turn === turn) this.#armSilence(turn.spoken);
+    if (this.turn !== turn) return;
+    if (this.reportDue && this.notes.length && !this.ending && !this.closed && !turn.controller.signal.aborted) {
+      this.reportDue = false;
+      return this.#runTurn([]);
+    }
+    this.reportDue = false;
+    this.#armSilence(turn.spoken);
   }
 
   // Deterministic gate: only an explicit yes from the caller executes a pending action.
@@ -431,8 +462,12 @@ export class CallSession {
   #say(turn, token) {
     if (turn.controller.signal.aborted || !token) return;
     turn.held = (turn.held || "") + token;
-    const cut = turn.held.search(/\s\S*$/);
+    let cut = turn.held.search(/\s\S*$/);
     if (cut === -1) return;
+    // Keep "incident" with the id that may follow it, so "Incident INC-2042" is not spoken as "incident incident".
+    const lead = /\bincident\s$/i.exec(turn.held.slice(0, cut + 1));
+    if (lead) cut = lead.index - 1;
+    if (cut < 0) return;
     this.#emitSpeech(turn, turn.held.slice(0, cut + 1));
     turn.held = turn.held.slice(cut + 1);
   }
@@ -443,7 +478,19 @@ export class CallSession {
   }
 
   #emitSpeech(turn, text) {
-    const out = speakable(text);
+    // Server notes are for the model only. If it ever echoes or invents one, it is not spoken.
+    let rest = text;
+    let kept = "";
+    while (rest) {
+      const tag = turn.muted ? "</server_note>" : "<server_note>";
+      const at = rest.indexOf(tag);
+      if (!turn.muted) kept += at === -1 ? rest : rest.slice(0, at);
+      if (at === -1) break;
+      turn.muted = !turn.muted;
+      rest = rest.slice(at + tag.length);
+    }
+    if (!kept.trim() && kept !== text) return;
+    const out = speakable(kept);
     turn.spoken += out;
     this.speak(out, false);
   }
@@ -582,8 +629,12 @@ export class CallSession {
         return acknowledgeIncident(this.world, { engineer: "on-call engineer (by phone)" }, now);
       case "post_status_update":
         return postStatusUpdate(this.world, input, now);
-      case "escalate":
-        return escalate(this.world, input, now);
+      case "escalate": {
+        if (input.to !== "secondary" || !this.bringIn) return escalate(this.world, input, now);
+        const result = await this.bringIn(input);
+        if (!result.error) this.world.actionLog.push({ at: now, action: "escalate", to: "secondary on-call (phoned)", reason: input.reason });
+        return result;
+      }
       case "request_action": {
         const def = GUARDED_ACTIONS[input.action];
         if (!def) return { error: `Unknown action "${input.action}".` };

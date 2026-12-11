@@ -100,6 +100,9 @@
       <div class="row">
         <button id="pageBtn" class="ghost" style="flex:1">Trigger the incident: agent phones the on-call engineer</button>
       </div>
+      <div class="row">
+        <button id="standbyBtn" class="ghost" style="flex:1">Stand by as the secondary on-call (this browser rings)</button>
+      </div>
       <div class="status" role="status"><span class="dot" id="dot"></span><span id="status">Not connected. Your browser will ask for the microphone.</span></div>
       <p class="hint" id="phoneHint" hidden>Or dial <b id="phone"></b> from any phone.</p>
       <ul class="try">
@@ -321,6 +324,13 @@ function onEvent(e) {
         if (["no-answer", "busy", "failed", "canceled", "completed"].includes(e.status)) { $("pageBtn").disabled = false; if (e.status === "completed") setStatus("Call ended.", ""); paging = null; }
       }
       break;
+    case "escalated":
+      addLog(el("div", "evt act", e.text));
+      setStatus(e.text, "");
+      break;
+    case "note":
+      addLog(el("div", "evt", e.text));
+      break;
     case "sms":
       addLog(el("div", "evt act", "text sent to " + e.to + " · " + e.body));
       break;
@@ -381,8 +391,56 @@ async function startCall() {
   }
 }
 
+// Secondary on-call: this tab registers to receive calls. It rings when the primary does not answer a page,
+// or when the primary asks the agent to bring the secondary into the call.
+let standby = null;
+let ringing = null;
+function onCallLive(c) {
+  call = c;
+  setStatus("On the call. Just talk.", "live");
+  $("callBtn").textContent = "Hang up";
+  $("callBtn").className = "hang";
+  $("callBtn").disabled = false;
+  $("muteBtn").hidden = false;
+  c.on("disconnect", () => idle(standby ? "Call ended. Still standing by as the secondary on-call." : "Call ended.", ""));
+  c.on("error", (err) => idle("Call problem: " + (err.message || err.code), "err"));
+}
+$("standbyBtn").addEventListener("click", async () => {
+  if (standby) {
+    standby.destroy();
+    standby = null;
+    $("standbyBtn").textContent = "Stand by as the secondary on-call (this browser rings)";
+    return setStatus("No longer standing by.", "");
+  }
+  try {
+    const res = await fetch("/api/token", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: $("code").value.trim(), role: "secondary" }) });
+    if (res.status === 401) throw new Error("That access code isn't right.");
+    if (!res.ok) throw new Error("Couldn't get a token from the server.");
+    await navigator.mediaDevices.getUserMedia({ audio: true }).then((m) => m.getTracks().forEach((t) => t.stop())); // ask for the microphone now, not when it rings
+    standby = new Twilio.Device((await res.json()).token, { logLevel: "error" });
+    standby.on("error", (err) => setStatus("Stand-by problem: " + (err.message || err.code), "err"));
+    standby.on("incoming", (incoming) => {
+      ringing = incoming;
+      setStatus("Incoming call for the secondary on-call. Press Answer.", "live");
+      $("callBtn").textContent = "Answer";
+      incoming.on("cancel", () => { ringing = null; idle("The call stopped ringing.", ""); });
+    });
+    await standby.register();
+    $("standbyBtn").textContent = "Stop standing by";
+    setStatus("Standing by as the secondary on-call. This browser will ring.", "");
+  } catch (err) {
+    standby = null;
+    setStatus(err.name === "NotAllowedError" ? "Microphone access was blocked. Allow it for this page and try again." : err.message, "err");
+  }
+});
+
 $("callBtn").addEventListener("click", () => {
-  if (call) call.disconnect();
+  if (ringing) {
+    const incoming = ringing;
+    ringing = null;
+    incoming.accept();
+    onCallLive(incoming);
+  } else if (call) call.disconnect();
   else startCall();
 });
 $("muteBtn").addEventListener("click", () => {

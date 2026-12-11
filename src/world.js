@@ -162,6 +162,26 @@ export async function snapshot(world) {
   return { incident: incidentFrom(world, summary), services: summary.services, actions: world.actionLog, stale: Boolean(fresh.error) };
 }
 
+/** What the secondary on-call hears when they pick up, before being connected to the caller. Plain text; the caller makes it speakable. */
+export async function handoffBriefing(world, reason) {
+  const { incident, services } = await snapshot(world);
+  const svc = services.find((s) => s.service === AFFECTED);
+  const changes = world.actionLog
+    .filter((a) => ["rollback", "restart", "scale"].includes(a.action))
+    .map((a) => (a.action === "rollback" ? `rolled back ${a.service} to ${a.to}` : a.action === "restart" ? `restarted ${a.service}` : `scaled ${a.service} to ${a.to} replicas`));
+  const why = String(reason || "").replace(/[^\w .,'%-]/g, " ").slice(0, 160).trim();
+  return [
+    "Hi, this is the AI on-call assistant.",
+    `The primary on-call asked me to bring you into ${incident.incident_id ? incident.incident_id : "an incident"} on ${AFFECTED}.`,
+    `${AFFECTED} is on ${svc.version} with an error rate of about ${Math.round(svc.error_rate_percent)} percent, and it looks ${svc.health}.`,
+    changes.length ? `So far they have ${changes.join(", and ")}.` : "Nothing has been changed yet.",
+    why ? `The reason they gave: ${why}.` : "",
+    "Connecting you to them now.",
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
 // One text message recapping the call. South Korean carriers deliver 140 bytes per segment and do not
 // join longer messages, so this stays plain ASCII and is cut to fit one segment.
 export async function callSummary(world) {

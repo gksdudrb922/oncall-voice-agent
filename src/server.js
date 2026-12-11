@@ -6,8 +6,8 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
-import { CallSession, openingLine } from "./agent.js";
-import { createWorld, snapshot, callSummary } from "./world.js";
+import { CallSession, openingLine, speakable } from "./agent.js";
+import { createWorld, snapshot, callSummary, handoffBriefing } from "./world.js";
 import { startOps, ops } from "./ops.js";
 import { STT_PROFILES, DEFAULT_STT, TEST_SENTENCES, DICTATION_GREETING, DictationSession, saveResult, loadResults } from "./stt.js";
 
@@ -27,6 +27,9 @@ const PAGE_COOLDOWN_SECONDS = Number(process.env.PAGE_COOLDOWN_SECONDS || 60);
 const MAX_CALL_SECONDS = Number(process.env.MAX_CALL_SECONDS || 600);
 const MAX_MINUTES_PER_DAY = Number(process.env.MAX_MINUTES_PER_DAY || 60);
 const MAX_CALLS_PER_CALLER = Number(process.env.MAX_CALLS_PER_CALLER || 6);
+// The secondary on-call is a browser: a tab that chose "stand by" on the page registers under this identity.
+const SECONDARY = "secondary-oncall";
+const rooms = new Map(); // conference room -> { entry, session, briefing, joined }
 const SMS_SUMMARY = (process.env.SMS_SUMMARY || "on") !== "off";
 const mask = (n) => n.slice(0, 3) + "•".repeat(Math.max(0, n.length - 5)) + n.slice(-2);
 const rest = twilio(process.env.TWILIO_API_KEY, process.env.TWILIO_API_SECRET, { accountSid: process.env.TWILIO_ACCOUNT_SID });
@@ -171,11 +174,13 @@ fastify.get("/vendor/twilio.min.js", async (_req, reply) => {
 fastify.post("/api/token", async (req, reply) => {
   if (!codeOk(req.body?.code)) return reply.code(401).send({ error: "Wrong access code." });
   const viewId = randomBytes(12).toString("hex");
+  // A tab standing by as the secondary on-call may receive calls; every other tab can only place one.
+  const standby = req.body?.role === "secondary";
   const token = new twilio.jwt.AccessToken(process.env.TWILIO_ACCOUNT_SID, process.env.TWILIO_API_KEY, process.env.TWILIO_API_SECRET, {
-    identity: `web-${viewId.slice(0, 8)}`,
-    ttl: 900,
+    identity: standby ? SECONDARY : `web-${viewId.slice(0, 8)}`,
+    ttl: standby ? 3600 : 900,
   });
-  token.addGrant(new twilio.jwt.AccessToken.VoiceGrant({ outgoingApplicationSid: process.env.TWIML_APP_SID, incomingAllow: false }));
+  token.addGrant(new twilio.jwt.AccessToken.VoiceGrant(standby ? { incomingAllow: true } : { outgoingApplicationSid: process.env.TWIML_APP_SID, incomingAllow: false }));
   return { token: token.toJwt(), viewId, phoneNumber: process.env.TWILIO_PHONE_NUMBER };
 });
 
@@ -205,7 +210,7 @@ fastify.post("/api/page", async (req, reply) => {
     lastPaged.delete(to);
     return reply.code(entry.unreachable ? 502 : 429).send({ error: entry.unreachable ? "The demo environment is not reachable right now." : "All demo environments are in use. Try again in a few minutes." });
   }
-  const twimlUrl = `https://${DOMAIN}/twiml?viewId=${viewId}${STT_PROFILES[req.body?.stt] ? `&stt=${req.body.stt}` : ""}${req.body?.mode === "dictation" ? "&mode=dictation" : ""}`;
+  const twimlUrl = entry.twimlUrl = `https://${DOMAIN}/twiml?viewId=${viewId}${STT_PROFILES[req.body?.stt] ? `&stt=${req.body.stt}` : ""}${req.body?.mode === "dictation" ? "&mode=dictation" : ""}`;
   pageWhenAlertFires(entry, to, viewId, twimlUrl).catch((err) => console.error("[page] failed:", err));
   return { viewId, to: mask(to) };
 });
@@ -265,9 +270,41 @@ fastify.post("/call-status", async (req, reply) => {
   const { CallSid, CallStatus, CallDuration } = req.body || {};
   console.log(`[page] ${CallSid} ${CallStatus}${CallDuration ? ` ${CallDuration}s` : ""}`);
   if (/^[a-f0-9]{24}$/.test(req.query.viewId || "")) publish(req.query.viewId, { type: "call_status", status: CallStatus });
-  // Nobody picked up, or the call ended before the voice session began: give the environment back.
+  const unanswered = ["no-answer", "busy", "failed", "canceled"].includes(CallStatus);
+  // A person who was being brought into a live call did not pick up: tell the caller.
+  const room = rooms.get(req.query.room);
+  if (room && unanswered && !room.joined) {
+    rooms.delete(req.query.room);
+    room.entry.room = null;
+    publish(room.entry.channel, { type: "note", text: "secondary on-call did not answer" });
+    room.session.report("The secondary on-call did not pick up the phone, so nobody has joined. Tell the caller in one sentence and carry on.");
+  }
   const entry = staged.get(req.query.viewId);
-  if (entry && !entry.session && ["no-answer", "busy", "failed", "canceled", "completed"].includes(CallStatus)) unstage(entry);
+  if (entry && !entry.session && unanswered && !entry.escalated && entry.twimlUrl) {
+    // The primary on-call did not answer the page: ring the secondary.
+    entry.escalated = true;
+    console.log(`[page] primary did not answer (${CallStatus}); calling the secondary on-call`);
+    publish(entry.channel, { type: "escalated", text: `Primary on-call did not answer (${CallStatus}). Calling the secondary on-call.` });
+    rest.calls
+      .create({
+        to: `client:${SECONDARY}`,
+        from: process.env.TWILIO_PHONE_NUMBER,
+        url: `${entry.twimlUrl}&escalated=1`,
+        method: "POST",
+        timeout: 30,
+        timeLimit: MAX_CALL_SECONDS + 30,
+        statusCallback: `https://${DOMAIN}/call-status?viewId=${req.query.viewId}`,
+        statusCallbackEvent: ["ringing", "answered", "completed"],
+        statusCallbackMethod: "POST",
+      })
+      .catch((err) => {
+        console.error(`[page] could not call the secondary: ${err.message}`);
+        unstage(entry);
+      });
+  } else if (entry && !entry.session && (unanswered || CallStatus === "completed")) {
+    // Nobody picked up, or the call ended before the voice session began: give the environment back.
+    unstage(entry);
+  }
   reply.code(204).send();
 });
 
@@ -298,6 +335,20 @@ fastify.post("/twiml", async (req, reply) => {
     return reply.code(403).send("Forbidden");
   }
   const response = new twilio.twiml.VoiceResponse();
+  // The secondary on-call picking up a call that brings them into a live incident call.
+  const joining = rooms.get(req.query?.room);
+  if (req.query?.mode === "join") {
+    if (!joining) {
+      response.hangup();
+      return reply.type("text/xml").send(response.toString());
+    }
+    joining.joined = true;
+    const relay = response.connect({ action: `https://${DOMAIN}/connect-action` }).conversationRelay({ url: `wss://${DOMAIN}/ws`, welcomeGreeting: joining.briefing, language: "en-US" });
+    relay.parameter({ name: "mode", value: "join" });
+    relay.parameter({ name: "room", value: req.query.room });
+    console.log(`[join] ${req.body?.CallSid} secondary on-call answered; briefing, then ${req.query.room}`);
+    return reply.type("text/xml").send(response.toString());
+  }
   const refused = admitCall(req.body?.Direction === "outbound-api" ? req.body?.To : req.body?.From);
   if (refused) {
     console.log(`[call] ${req.body?.CallSid} refused: ${refused}`);
@@ -336,7 +387,7 @@ fastify.post("/twiml", async (req, reply) => {
     if (!entry.keys.includes(callSid)) entry.keys.push(callSid);
     staged.set(callSid, entry);
     entry.openedWithIncident = Boolean(entry.state.incident.open_incident);
-    opening = entry.opening = openingLine(entry.state.incident, { outbound });
+    opening = entry.opening = openingLine(entry.state.incident, { outbound, escalated: opt("escalated") === "1" });
   }
   const connect = response.connect({ action: `https://${DOMAIN}/connect-action` });
   const relay = {
@@ -371,7 +422,14 @@ fastify.post("/connect-action", async (req, reply) => {
   const { CallSid, SessionStatus, SessionDuration, HandoffData, ErrorCode, ErrorMessage } = req.body || {};
   console.log(`[call] ${CallSid} relay session ${SessionStatus} after ${SessionDuration}s`, HandoffData || "", ErrorCode ? `error ${ErrorCode} ${ErrorMessage}` : "");
   const response = new twilio.twiml.VoiceResponse();
-  response.hangup();
+  let handoff = {};
+  try {
+    handoff = JSON.parse(HandoffData || "{}");
+  } catch {}
+  if (handoff.reason === "conference" && rooms.has(handoff.room)) {
+    // Both people leave their voice sessions and meet in one conference; the agent is no longer on the line.
+    response.dial({ timeLimit: 300 }).conference({ startConferenceOnEnter: true, endConferenceOnExit: true, beep: false, waitUrl: "" }, handoff.room);
+  } else response.hangup();
   reply.type("text/xml").send(response.toString());
 });
 
@@ -404,6 +462,18 @@ fastify.register(async (app) => {
           console.log(`[relay] setup ${msg.callSid} ${msg.direction} from ${msg.from}`);
           channel = msg.customParameters?.viewId || PHONE_CHANNEL;
           engineer = ONCALL_NUMBERS.find((n) => n === (msg.direction === "outbound-api" ? msg.to : msg.from)) || null;
+          if (msg.customParameters?.mode === "join") {
+            // The secondary on-call is hearing the briefing. When it ends, move both people into the conference.
+            const name = msg.customParameters.room;
+            const room = rooms.get(name);
+            if (!room) return ws.close();
+            setTimeout(() => {
+              publish(room.entry.channel, { type: "note", text: "secondary on-call joined; connecting the two callers" });
+              send({ type: "end", handoffData: JSON.stringify({ reason: "conference", room: name }) });
+              room.session.handoff(`The secondary on-call is on the line and has the briefing. Connecting you now.${room.recap ? " I'll text you the recap." : ""}`, { room: name });
+            }, 1000 + room.briefing.length * 62);
+            break;
+          }
           if (msg.customParameters?.mode === "dictation") {
             dictation = true;
             session = new DictationSession({
@@ -441,11 +511,12 @@ fastify.register(async (app) => {
               }
               if (token) publish(channel, { type: "token", token });
             },
-            end: (reason) => send({ type: "end", handoffData: JSON.stringify({ reason }) }),
+            end: (reason, extra) => send({ type: "end", handoffData: JSON.stringify({ reason, ...extra }) }),
             emit: (e) => {
               logEvent(msg.callSid, e);
               publish(channel, e);
             },
+            bringIn: (input) => bringInSecondary(entry, input, Boolean(SMS_SUMMARY && engineer)),
           });
           entry.session = session;
           clearTimeout(entry.expiry);
@@ -501,6 +572,37 @@ fastify.register(async (app) => {
     });
   });
 });
+
+// Phone the secondary on-call during a live call. When they answer they hear a briefing built from the
+// live state, then both people are moved into one conference.
+async function bringInSecondary(entry, { reason }, recap) {
+  if (entry.room) return { error: "The secondary on-call is already being called for this incident." };
+  const name = `inc-${randomBytes(8).toString("hex")}`;
+  entry.room = name;
+  rooms.set(name, { entry, session: entry.session, briefing: speakable(await handoffBriefing(entry.world, reason)), joined: false, recap });
+  setTimeout(() => rooms.delete(name), 15 * 60_000);
+  try {
+    const call = await rest.calls.create({
+      to: `client:${SECONDARY}`,
+      from: process.env.TWILIO_PHONE_NUMBER,
+      url: `https://${DOMAIN}/twiml?mode=join&room=${name}`,
+      method: "POST",
+      timeout: 25,
+      timeLimit: 420,
+      statusCallback: `https://${DOMAIN}/call-status?room=${name}`,
+      statusCallbackEvent: ["completed"],
+      statusCallbackMethod: "POST",
+    });
+    console.log(`[join] calling the secondary on-call as ${call.sid} for ${name}`);
+    publish(entry.channel, { type: "note", text: "phoning the secondary on-call" });
+    return { calling: "the secondary on-call", note: "Their phone is ringing. If they answer, the phone system briefs them and connects them to the caller, and you leave the call. A server note will tell you if they do not answer." };
+  } catch (err) {
+    rooms.delete(name);
+    entry.room = null;
+    console.error(`[join] could not call the secondary: ${err.message}`);
+    return { error: "The call to the secondary on-call could not be placed." };
+  }
+}
 
 function logEvent(callSid, e) {
   const id = callSid?.slice(-6);
