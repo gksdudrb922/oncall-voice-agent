@@ -4,7 +4,7 @@
 // traffic over HTTP, and is changed through a small operations API: rolling deploys, restarts, scaling.
 // Nothing here is scripted to look broken or fixed. Error rates, latency, memory and logs are measured
 // from what the replicas actually do; the only staged part is that a release with a real memory leak
-// gets deployed when a call starts (see startIncident() below) so that there is an incident to respond to.
+// gets deployed when a call starts (see SCENARIOS and startIncident() below) so that there is an incident to respond to.
 import http from "node:http";
 import { Worker } from "node:worker_threads";
 import { readdirSync, readFileSync } from "node:fs";
@@ -31,7 +31,12 @@ const LEASE_MS = num("LEASE_MINUTES", 12) * 60_000;
 const KEEP_MS = 5 * 60_000;
 
 const GOOD = { "checkout-api": "v2.30.4", "payments-gateway": "v5.8.2" };
-const BAD = { service: "checkout-api", version: "v2.31.0" };
+// The incidents that can be staged. Each is a real release with a real defect; the fix differs.
+const SCENARIOS = {
+  leak: { service: "checkout-api", version: "v2.31.0" }, // replicas run out of memory; roll back checkout-api
+  gateway: { service: "payments-gateway", version: "v5.9.0" }, // checkout fails because its dependency hangs; roll back payments-gateway
+};
+const NESTED_TIMEOUT_MS = 3000; // how long one service waits for another
 const REPLICAS = { "checkout-api": 3, "payments-gateway": 1 };
 const MAX_REPLICAS = 5;
 
@@ -80,7 +85,7 @@ class Replica {
         break;
       }
       case "call":
-        this.env.route(m.service, m.path, m.body).then((r) => {
+        this.env.route(m.service, m.path, m.body, NESTED_TIMEOUT_MS).then((r) => {
           if (this.state !== "dead") this.worker.postMessage({ type: "callres", id: m.id, status: r.status, body: r.body, error: r.error });
         });
         break;
@@ -104,14 +109,14 @@ class Replica {
     if (!this.retiring) this.env.services[this.service]?.replaceCrashed(this);
   }
 
-  request(path, body) {
+  request(path, body, timeout = REQUEST_TIMEOUT_MS) {
     if (this.state === "dead") return Promise.resolve({ status: 503, error: `${this.name} is not responding` });
     return new Promise((resolve) => {
       const id = ++this.reqSeq;
       const timer = setTimeout(() => {
         this.pending.delete(id);
         resolve({ status: 504, error: `${this.name} timed out` });
-      }, REQUEST_TIMEOUT_MS);
+      }, timeout);
       this.pending.set(id, (r) => {
         clearTimeout(timer);
         resolve(r);
@@ -133,7 +138,8 @@ class Service {
     this.env = env;
     this.name = name;
     this.version = version;
-    this.history = [{ version, at: Date.now(), by: "release automation", change: releaseInfo(name, version).change }];
+    // The known-good release each environment starts from. It is the baseline, not a recent change.
+    this.history = [{ version, at: Date.now(), by: "release automation", change: releaseInfo(name, version).change, baseline: true }];
     this.replicas = [];
     this.requests = []; // { t, status, ms }
     this.restarts = []; // timestamps of crash restarts
@@ -246,7 +252,7 @@ class Service {
     const previous = [...this.history].reverse().find((h) => h.version !== current.version);
     return {
       service: this.name,
-      current: { version: current.version, deployed_seconds_ago: Math.round((now - current.at) / 1000), deployed_by: current.by, change: current.change },
+      current: { version: current.version, deployed_seconds_ago: Math.round((now - current.at) / 1000), deployed_by: current.by, change: current.change, baseline: Boolean(current.baseline) },
       previous_version: previous?.version ?? null,
       rollback_available: Boolean(previous),
       available_releases: releases[this.name],
@@ -292,12 +298,12 @@ class Environment {
     while (this.logs.length && (this.logs[0].t < now - KEEP_MS || this.logs.length > 20_000)) this.logs.shift();
   }
 
-  async route(service, path, body) {
+  async route(service, path, body, timeout) {
     const svc = this.services[service];
     if (!svc) return { status: 404, error: `unknown service ${service}` };
     const started = performance.now();
     const targets = svc.replicas.filter((r) => r.routable);
-    const result = targets.length ? await targets[svc.rr++ % targets.length].request(path, body) : { status: 503, error: "no healthy upstream" };
+    const result = targets.length ? await targets[svc.rr++ % targets.length].request(path, body, timeout) : { status: 503, error: "no healthy upstream" };
     svc.record(result.status, performance.now() - started);
     if (result.status >= 500) this.log(service, "ERROR", `HTTP ${result.status} on POST ${path}: ${result.error}`);
     return result;
@@ -333,7 +339,7 @@ class Environment {
     while (this.owed >= 1 && this.inflight < 100) {
       this.owed--;
       this.inflight++;
-      const body = JSON.stringify({ cartId: randomUUID(), customerId: `cust-${Math.floor(Math.random() * 300)}`, amount: 5 + Math.round(Math.random() * 200) });
+      const body = JSON.stringify({ cartId: randomUUID(), customerId: `cust-${Math.floor(Math.random() * 5000)}`, amount: 5 + Math.round(Math.random() * 200) });
       fetch(`http://127.0.0.1:${this.port}/env/${this.id}/checkout-api/checkout/confirm`, { method: "POST", headers: { "content-type": "application/json" }, body })
         .then((r) => r.arrayBuffer())
         .catch(() => {})
@@ -341,12 +347,14 @@ class Environment {
     }
   }
 
-  /** Stage the incident: ship the release that leaks. Everything that follows is real. */
-  startIncident() {
+  /** Stage the incident: ship a release with a real defect. Everything that follows is real. */
+  startIncident(scenario) {
     if (this.incidentStartedAt) return;
-    const info = releaseInfo(BAD.service, BAD.version);
+    this.scenario = SCENARIOS[scenario] ? scenario : Object.keys(SCENARIOS)[Math.floor(Math.random() * Object.keys(SCENARIOS).length)];
+    const { service, version } = SCENARIOS[this.scenario];
+    const info = releaseInfo(service, version);
     this.incidentStartedAt = Date.now();
-    this.services[BAD.service].roll(BAD.version, { by: info.author, change: info.change });
+    this.services[service].roll(version, { by: info.author, change: info.change });
   }
 
   release() {
@@ -440,12 +448,13 @@ export async function start({ port = num("PORT", 8090), token = process.env.OPS_
       if (token && req.headers.authorization !== `Bearer ${token}`) return send(401, { error: "unauthorized" });
 
       if (url.pathname === "/ops/leases" && req.method === "POST") {
-        const { holder = "unknown", minutes, incident = true } = await readJson(req);
+        const { holder = "unknown", minutes, incident = true, scenario } = await readJson(req);
         const env = [...envs.values()].find((e) => !e.lease);
         if (!env) return send(409, { error: "every environment is in use" });
         env.lease = { holder, until: Date.now() + (minutes ? minutes * 60_000 : LEASE_MS) };
         await env.clean;
-        if (incident) env.startIncident();
+        if (incident) env.startIncident(scenario);
+        console.log(`[target] ${env.id} leased by ${holder}; scenario ${env.scenario ?? "none"}`);
         return send(200, env.summary());
       }
 

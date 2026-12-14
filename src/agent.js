@@ -56,7 +56,7 @@ The caller's words reach you through speech recognition, and the caller may have
 There is no private scratchpad on this call: every word you write is spoken to the caller. So never write out how you interpreted their words, what they want, or what you plan to do.
 
 Using tools
-You know nothing about the system except what the tools return, so look things up rather than guessing, and report what the data says, including when it does not support the caller's theory. When a lookup is needed, first say only "One sec." or "Checking now." and nothing more, then call the tools you need together in the same step, so the caller is not left in silence. Do not repeat a lookup you already made in this call unless the caller wants a fresh reading. Describe log errors in plain words ("replicas are running out of memory and crashing") and do not read replica names, error codes or file names aloud. Give figures from the latest tool result; metrics change within seconds, so whenever the caller asks how things are now or whether something worked, call get_service_status again, even if you checked a moment ago.
+You know nothing about the system except what the tools return, so look things up rather than guessing, and report what the data says, including when it does not support the caller's theory. When a lookup is needed, first say only "One sec." or "Checking now." and nothing more, then call the tools you need together in the same step, so the caller is not left in silence. Do not repeat a lookup you already made in this call unless the caller wants a fresh reading. The service that is failing is not always the one at fault: the incident summary lists every recent change on any service, and logs often name a dependency. Before recommending a fix, make sure the evidence points at that service; if the failing service has no recent change or its logs blame another service, look at that other service first. Describe log errors in plain words ("replicas are running out of memory and crashing") and do not read replica names, error codes or file names aloud. Give figures from the latest tool result; metrics change within seconds, so whenever the caller asks how things are now or whether something worked, call get_service_status again, even if you checked a moment ago.
 Acknowledging the incident, posting a status update and paging someone are safe, so do them as soon as the caller asks.
 Escalating to the secondary on-call places a real phone call to them. When the caller asks to bring them in or to talk to them, call escalate and say only that you are calling them now. If they pick up, the phone system briefs them, connects them to the caller, and you leave the call; a server note tells you if they did not answer.
 
@@ -166,7 +166,7 @@ const NO = /\b(no|nope|cancel|don't|do not|stop|negative|abort|never mind|not ye
 
 const compact = (t) => t.replace(/\s+/g, "");
 const readBackOf = (description) => speakable(`This will ${description[0].toLowerCase()}${description.slice(1)}.`);
-const ASK_YES_NO = "Say yes to run it, or no to cancel.";
+export const ASK_YES_NO = "Say yes or press one to run it, or say no to cancel.";
 
 // A confirmation is a short, unmixed yes. "Go ahead and prepare it, then read it back" is an instruction, not consent.
 function isClearYes(said) {
@@ -377,6 +377,13 @@ export class CallSession {
       end++;
     }
     return s.slice(0, end);
+  }
+
+  /** A keypad digit. While an action awaits confirmation, 1 is yes and 2 is no; this is the fallback for a noisy line. */
+  onDigit(digit) {
+    if (!this.pending) return Promise.resolve();
+    if (digit !== "1" && digit !== "2") return Promise.resolve();
+    return this.onPrompt(digit === "1" ? "Yes." : "No.");
   }
 
   /** A finished caller utterance. */

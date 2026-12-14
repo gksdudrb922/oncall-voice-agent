@@ -26,8 +26,11 @@ const ago = (seconds) => (seconds < 90 ? `${seconds} seconds` : `${Math.round(se
 function incidentFrom(world, summary) {
   const { alert } = summary;
   const svc = summary.services.find((s) => s.service === AFFECTED);
-  const deploy = summary.deploys[AFFECTED].current;
-  const lastDeploy = `${deploy.version} deployed ${ago(deploy.deployed_seconds_ago)} ago by ${deploy.deployed_by}`;
+  // Every release that went out recently, on any service: the usual suspects.
+  const recentChanges = Object.values(summary.deploys)
+    .filter((d) => !d.current.baseline)
+    .map((d) => ({ service: d.service, version: d.current.version, deployed: `${ago(d.current.deployed_seconds_ago)} ago`, deployed_by: d.current.deployed_by, change: d.current.change }));
+  const lastDeploy = recentChanges.length ? recentChanges : "No service has had a release recently.";
   if (alert.state === "ok") {
     return {
       open_incident: false,
@@ -36,7 +39,7 @@ function incidentFrom(world, summary) {
       affected_service: AFFECTED,
       current_error_rate_percent: svc.error_rate_percent,
       alert_threshold_percent: 2,
-      last_deploy: lastDeploy,
+      recent_changes: lastDeploy,
     };
   }
   return {
@@ -54,7 +57,7 @@ function incidentFrom(world, summary) {
       svc.error_rate_percent >= 2 ? `About ${Math.round(svc.error_rate_percent)} percent of checkout attempts are failing.` : "Checkout is succeeding normally again.",
     current_error_rate_percent: svc.error_rate_percent,
     alert_threshold_percent: 2,
-    last_deploy: lastDeploy,
+    recent_changes: lastDeploy,
   };
 }
 
@@ -70,8 +73,9 @@ export const getServiceStatus = (world, { service }) => ops.status(world.env, se
 export async function getRecentDeploys(world, { service }) {
   const d = await ops.deploys(world.env, service);
   if (d.error) return d;
-  const { deployed_seconds_ago, ...current } = d.current;
-  return { service, current: { ...current, deployed: `${ago(deployed_seconds_ago)} ago` }, previous_version: d.previous_version, rollback_available: d.rollback_available };
+  const { deployed_seconds_ago, baseline, ...current } = d.current;
+  const deployed = baseline ? "long-running baseline release; not a recent change" : `${ago(deployed_seconds_ago)} ago`;
+  return { service, current: { ...current, deployed }, previous_version: d.previous_version, rollback_available: d.rollback_available };
 }
 
 export const searchLogs = (world, { service, query }) => ops.logs(world.env, service, query);

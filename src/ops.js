@@ -30,7 +30,7 @@ async function call(method, path, body) {
 const svc = (env, service) => `/ops/${env}/services/${encodeURIComponent(service)}`;
 
 export const ops = {
-  lease: (holder, { minutes, incident = true } = {}) => call("POST", "/ops/leases", { holder, minutes, incident }),
+  lease: (holder, { minutes, incident = true, scenario } = {}) => call("POST", "/ops/leases", { holder, minutes, incident, scenario }),
   release: (env, holder = "") => call("DELETE", `/ops/${env}/lease?holder=${encodeURIComponent(holder)}`),
   summary: (env) => call("GET", `/ops/${env}`),
   status: (env, service) => call("GET", svc(env, service)),

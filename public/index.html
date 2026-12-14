@@ -101,6 +101,14 @@
         <button id="pageBtn" class="ghost" style="flex:1">Trigger the incident: agent phones the on-call engineer</button>
       </div>
       <div class="row">
+        <label for="scenario" class="hint" style="margin:0">Incident</label>
+        <select id="scenario" style="flex:1">
+          <option value="">Surprise me</option>
+          <option value="leak">Memory leak in a checkout release</option>
+          <option value="gateway">Payments gateway release that hangs</option>
+        </select>
+      </div>
+      <div class="row">
         <button id="standbyBtn" class="ghost" style="flex:1">Stand by as the secondary on-call (this browser rings)</button>
       </div>
       <div class="status" role="status"><span class="dot" id="dot"></span><span id="status">Not connected. Your browser will ask for the microphone.</span></div>
@@ -205,7 +213,7 @@ function render(state) {
     $("incId").textContent = "No alert yet";
     $("incSev").hidden = true;
     $("incTitle").textContent = "Alert rule: checkout-api error rate above 2 percent";
-    $("incImpact").textContent = `Last deploy: ${inc.last_deploy}.`;
+    $("incImpact").textContent = Array.isArray(inc.recent_changes) ? `Recent change: ${inc.recent_changes.map((c) => `${c.service} ${c.version}, ${c.deployed}`).join("; ")}.` : inc.recent_changes;
     st.textContent = "watching";
     st.className = "badge";
   }
@@ -375,7 +383,7 @@ async function startCall() {
     device?.destroy();
     device = new Twilio.Device(token, { logLevel: "error" });
     device.on("error", (err) => idle("Call problem: " + (err.message || err.code), "err"));
-    call = await device.connect({ params: { viewId } });
+    call = await device.connect({ params: { viewId, scenario: $("scenario").value, turn: new URLSearchParams(location.search).get("turn") || "" } });
     call.on("accept", () => {
       setStatus("On the call. Just talk.", "live");
       $("callBtn").textContent = "Hang up";
@@ -453,7 +461,7 @@ $("pageBtn").addEventListener("click", async () => {
   $("pageBtn").disabled = true;
   setStatus("Deploying the faulty release…");
   try {
-    const res = await fetch("/api/page", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: $("code").value.trim() }) });
+    const res = await fetch("/api/page", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: $("code").value.trim(), scenario: $("scenario").value }) });
     const body = await res.json();
     if (!res.ok) throw new Error(body.error || "Couldn't place the call.");
     paging = body.to;

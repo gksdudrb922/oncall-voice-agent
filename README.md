@@ -77,17 +77,24 @@ flowchart LR
 - **Metrics** computed from what the router saw in the last twenty seconds, **logs** collected from the replicas and the router, and **an alert rule** (checkout error rate above 2% for five seconds).
 - **An operations API**: status, logs, deploy history, rolling deploy of any release, rollback, restart, scale.
 
-`checkout-api` v2.31.0 caches whole payment sessions keyed by cart and never evicts them. Under traffic each replica fills its heap in a few seconds, Node terminates it with `ERR_WORKER_OUT_OF_MEMORY`, it is restarted, and the cycle repeats. That crash loop is the incident. Restarting or scaling helps as much as it would in real life, which is not much; rolling back to v2.30.4 fixes it.
+Two incidents can be staged, each a real release with a real defect, and the right fix differs:
+
+| Incident | What actually happens | What fixes it |
+|---|---|---|
+| Memory leak (`checkout-api` v2.31.0) | The release caches whole payment sessions keyed by cart and never evicts them. Each replica fills its heap in a few seconds, Node terminates it with `ERR_WORKER_OUT_OF_MEMORY`, it restarts, and the cycle repeats | Roll back `checkout-api`. A restart buys a few seconds |
+| Hanging dependency (`payments-gateway` v5.9.0) | The release adds a risk check that cannot succeed here and retries it without limit. Sessions for larger payments never open; `checkout-api`, whose own code has not changed, times out waiting and returns 502 | Roll back `payments-gateway`. `checkout-api` has nothing to roll back to |
+
+The second one is there because the alert names the service that is failing, not the one at fault. The agent is not told which incident it is in; it has to read the recent changes and the logs.
 
 ## How Twilio is used
 
 | Twilio product | Used for |
 |---|---|
-| Conversation Relay | Speech-to-text, text-to-speech and interruption handling for every call, over one WebSocket |
-| Programmable Voice | The phone number, the voice webhook, and outbound calls that page the engineer (`calls.create`) |
-| Voice JavaScript SDK | Calling the agent from a browser tab with a short-lived access token scoped to one TwiML App |
+| Conversation Relay | Speech-to-text, text-to-speech, interruption handling and keypad digits for every call, over one WebSocket |
+| Programmable Voice | The phone number, the voice webhook, outbound calls that page the engineer (`calls.create`), calls to a browser client, and a conference that joins the secondary on-call to the engineer |
+| Voice JavaScript SDK | Calling the agent from a browser tab with a short-lived access token scoped to one TwiML App, and receiving calls in a tab that stands by as the secondary on-call |
 | Request validation | Every webhook and the WebSocket handshake are checked against `X-Twilio-Signature` |
-| Call status callbacks | Ringing, answered and no-answer states shown on the dashboard |
+| Call status callbacks | Ringing, answered and no-answer states on the dashboard; an unanswered page is escalated to the secondary on-call |
 | Programmable Messaging | When the call ends, the engineer gets a one-message recap of what was done and the current error rate |
 
 ## Design decisions
@@ -105,6 +112,8 @@ This came from a real failure during testing: a caller spoke over the read-back,
 
 **Answers come from lookups, not memory.** The model knows nothing about the system except what tools return. Metrics move within seconds, so the server tells the model when its last reading is out of date, and after an approved action it re-checks on its own and reports the result if the caller is quietly waiting.
 
+**A keypad works when a voice does not.** On a noisy line the confirmation can also be given with the keypad: 1 for yes, 2 for no (Conversation Relay DTMF detection). The same rule applies as for speech: a digit pressed over the read-back does not count, and the action is read again.
+
 **Written for the ear.** Replies are one or two sentences; the briefing is three. Version strings and service names are converted to speakable words in code (`v2.30.4` becomes "two point thirty point four"), and speech is released on word boundaries so a token split never breaks a number.
 
 **Speech recognition errors are expected.** Domain words that the recognizer gets wrong on accented or noisy lines ("logs", "roll it back", "page") are corrected in code before the model sees them. When an utterance still makes no sense, the agent asks instead of guessing.
@@ -117,13 +126,17 @@ This came from a real failure during testing: a caller spoke over the read-back,
 - Phone: dial the project number. Open the page with `?watch=phone` to follow the call live.
 - Outbound: press **Trigger the incident**. The faulty release is deployed, and when the alert fires the agent phones the configured on-call number.
 
+The **Incident** selector picks which of the two incidents is staged; a call to the phone number gets one at random.
+
+To see escalation, open the page in a second tab or on another device and press **Stand by as the secondary on-call**. That browser then rings when the page to the phone goes unanswered, or when the engineer says "get the secondary on-call on the line"; in the second case the secondary hears a briefing built from the live state and the two are joined in one call.
+
 On a call you place yourself, the agent first says the faulty release is going out and then announces the alert a few seconds later; you can talk to it in the meantime.
 
 The hosted address, phone number and access code are in the Devpost submission.
 
 Things to say: "Give me the briefing." · "What do the logs say?" · "Who deployed it?" · "Acknowledge the incident." · "Roll it back." then "Yes." · "Did it work?" · "Post an update to the channel." · "That's all, thanks."
 
-Things to try on purpose: cut in while it talks; say "No" at the confirmation; ask "Is that safe?" instead of answering yes or no; ask for a restart instead of a rollback and then ask whether it helped; ask whether the payments gateway is the problem.
+Things to try on purpose: cut in while it talks; say "No" at the confirmation, or press 1 instead of saying yes; ask "Is that safe?" instead of answering yes or no; ask for a restart instead of a rollback and then ask whether it helped; ask whether the payments gateway is the problem.
 
 ## Run it yourself
 
@@ -164,6 +177,7 @@ Settings (`.env`):
 | `MAX_CALL_SECONDS`, `MAX_CONCURRENT_CALLS`, `MAX_CALLS_PER_DAY`, `MAX_CALLS_PER_CALLER`, `MAX_MINUTES_PER_DAY`, `MAX_PAGES_PER_DAY`, `PAGE_COOLDOWN_SECONDS` | Spend limits |
 | `SIGNATURE_MODE` | `enforce` (default) or `warn` |
 | `OPS_URL`, `OPS_TOKEN` | Address and bearer token of a separately deployed target environment. Leave `OPS_URL` empty to run it in-process |
+| `TURN_DETECTION` | `on` enables Twilio's semantic turn detection (`TURN_MIN_SILENCE_MS`, default 500). Off by default; append `?turn=1` to the page address to try it on a browser call |
 | `SMS_SUMMARY` | `on` (default) texts the recap to the allow-listed number that was on the call; `off` disables it |
 
 Deployment: two Fly.io apps. `fly.toml` and the `Dockerfile` run the agent server as a single always-on machine; call state is kept in memory, so run exactly one instance. `target/fly.toml` runs the target environment as a private app that the agent reaches over Fly's private network.

@@ -30,6 +30,10 @@ const MAX_CALLS_PER_CALLER = Number(process.env.MAX_CALLS_PER_CALLER || 6);
 // The secondary on-call is a browser: a tab that chose "stand by" on the page registers under this identity.
 const SECONDARY = "secondary-oncall";
 const rooms = new Map(); // conference room -> { entry, session, briefing, joined }
+// Twilio's semantic turn detection waits a little longer before deciding the caller has finished, so a
+// sentence with a pause in it arrives as one turn instead of several. Off by default until measured on calls.
+const TURN_DETECTION = process.env.TURN_DETECTION === "on";
+const TURN_SETTINGS = { turnDetection: true, turnMinSilence: Number(process.env.TURN_MIN_SILENCE_MS || 500), speechTimeout: 2000 };
 const SMS_SUMMARY = (process.env.SMS_SUMMARY || "on") !== "off";
 const mask = (n) => n.slice(0, 3) + "•".repeat(Math.max(0, n.length - 5)) + n.slice(-2);
 const rest = twilio(process.env.TWILIO_API_KEY, process.env.TWILIO_API_SECRET, { accountSid: process.env.TWILIO_ACCOUNT_SID });
@@ -123,9 +127,10 @@ function publish(channel, event) {
 
 // ---- Environments: every call works in its own leased environment of the target system (see target/). ----
 const staged = new Map(); // CallSid or viewId -> entry
-async function stage(key, channel) {
+const SCENARIOS = ["leak", "gateway"];
+async function stage(key, channel, scenario) {
   const holder = `call-${key.slice(-10)}`;
-  const lease = await ops.lease(holder, { minutes: Math.ceil(MAX_CALL_SECONDS / 60) + 3 });
+  const lease = await ops.lease(holder, { minutes: Math.ceil(MAX_CALL_SECONDS / 60) + 3, scenario: SCENARIOS.includes(scenario) ? scenario : undefined });
   if (lease.error) return lease;
   const entry = { keys: [key], env: lease.env, holder, world: createWorld(lease.env, lease), channel, session: null, state: null, gone: false };
   entry.state = await snapshot(entry.world);
@@ -209,7 +214,7 @@ fastify.post("/api/page", async (req, reply) => {
   pagesToday++;
   lastPaged.set(to, Date.now());
   const viewId = randomBytes(12).toString("hex");
-  const entry = await stage(viewId, viewId);
+  const entry = await stage(viewId, viewId, req.body?.scenario);
   if (entry.error) {
     lastPaged.delete(to);
     return reply.code(entry.unreachable ? 502 : 429).send({ error: entry.unreachable ? "The demo environment is not reachable right now." : "All demo environments are in use. Try again in a few minutes." });
@@ -379,7 +384,7 @@ fastify.post("/twiml", async (req, reply) => {
     // the faulty release starts rolling out as the call connects.
     let entry = staged.get(viewId);
     if (!entry) {
-      entry = await stage(callSid, viewId);
+      entry = await stage(callSid, viewId, opt("scenario"));
       if (!entry.error) publish(viewId, { type: "staged", text: "Call connected. Faulty release deployed to checkout-api; the agent will announce the alert when it fires.", state: entry.state });
     }
     if (entry.error) {
@@ -402,6 +407,8 @@ fastify.post("/twiml", async (req, reply) => {
     hints: HINTS,
     ignoreBackchannel: true,
     interruptSensitivity: "medium",
+    dtmfDetection: true, // keypad fallback for the confirmation: 1 is yes, 2 is no
+    ...(TURN_DETECTION || opt("turn") === "1" ? TURN_SETTINGS : {}),
     // echoPromptFiltering stays off: it drops caller words that match what the agent just said,
     // which swallowed the caller's "Yes" right after "Say yes to run it".
   };
@@ -540,6 +547,11 @@ fastify.register(async (app) => {
           if (msg.last === false) break; // partial transcript
           promptAt = Date.now();
           session?.onPrompt(msg.voicePrompt || "").catch((err) => console.error("[relay] prompt failed", err));
+          break;
+        case "dtmf":
+          console.log(`[${session?.callSid?.slice(-6)}] keypad: ${msg.digit}`);
+          publish(channel, { type: "note", text: `keypad ${msg.digit}` });
+          session?.onDigit?.(String(msg.digit))?.catch((err) => console.error("[relay] digit failed", err));
           break;
         case "interrupt":
           session?.onInterrupt(msg.utteranceUntilInterrupt || "");

@@ -5,7 +5,7 @@
 //   - a production action runs on anything but a clear yes to a read-back that was heard in full
 //   npm run fuzz -- 10        (number of conversations, default 6)
 import { setTimeout as sleep } from "node:timers/promises";
-import { CallSession, openingLine } from "../src/agent.js";
+import { CallSession, openingLine, ASK_YES_NO } from "../src/agent.js";
 import { startOps, ops } from "../src/ops.js";
 import { createWorld, getIncidentSummary } from "../src/world.js";
 
@@ -76,7 +76,7 @@ for (current = 1; current <= RUNS; current++) {
     if (cutIn === null) {
       await turn;
       // Heard in full. If this reply ended with the read-back question, the next clear yes is real consent.
-      consentPossible = Boolean(session.pending) && /Say yes to run it, or no to cancel\.\s*$/.test(spoken);
+      consentPossible = Boolean(session.pending) && spoken.trim().endsWith(ASK_YES_NO);
       console.log(`  "${said}" -> heard in full${consentPossible ? " (read-back)" : ""}`);
     } else {
       await Promise.race([turn, sleep(cutIn)]);
@@ -86,7 +86,12 @@ for (current = 1; current <= RUNS; current++) {
       } catch (err) {
         fail(current, `onInterrupt threw: ${err.stack?.split("\n").slice(0, 2).join(" ")}`);
       }
-      consentPossible = false; // whatever was being said was talked over
+      // Talked over. Consent stays possible only if the cut came after the whole action had been read back
+      // (the caller may cut off the closing "say yes or..." question).
+      const squeeze = (t) => t.replace(/\s+/g, "");
+      const readBack = session.pending?.readBack;
+      const wasReadBackTurn = Boolean(readBack) && squeeze(spoken).includes(squeeze(readBack.slice(0, -1)));
+      consentPossible = wasReadBackTurn ? squeeze(heard).includes(squeeze(readBack.slice(0, -1))) : consentPossible && Boolean(session.pending);
       console.log(`  "${said}" -> cut in after ${Math.round(cutIn)} ms, heard ${heard.length}/${spoken.length} chars`);
       await sleep(100 + Math.random() * 400);
     }

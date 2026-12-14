@@ -9,7 +9,7 @@ import { startOps, ops } from "../src/ops.js";
 import { createWorld, getIncidentSummary } from "../src/world.js";
 
 await startOps();
-const lease = await ops.lease("text-console");
+const lease = await ops.lease("text-console", { scenario: process.env.SCENARIO }); // SCENARIO=leak | gateway, default random
 if (lease.error) {
   console.error(lease.error);
   process.exit(1);
