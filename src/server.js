@@ -47,6 +47,10 @@ for (const level of ["log", "warn", "error"]) {
   console[level] = (...args) => original(new Date().toISOString().slice(11, 23), ...args);
 }
 
+// Last line of defence: log and keep serving the other calls.
+process.on("uncaughtException", (err) => console.error("[fatal] uncaught exception:", err));
+process.on("unhandledRejection", (err) => console.error("[fatal] unhandled rejection:", err));
+
 const fastify = Fastify({ logger: false });
 await fastify.register(fastifyFormBody);
 await fastify.register(fastifyWs);
@@ -451,6 +455,14 @@ fastify.register(async (app) => {
     };
 
     ws.on("message", (data) => {
+      try {
+        onMessage(data);
+      } catch (err) {
+        // One call's failure must not take the server, and every other call, down with it.
+        console.error(`[relay] message handling failed for ${session?.callSid ?? "?"}:`, err);
+      }
+    });
+    const onMessage = (data) => {
       let msg;
       try {
         msg = JSON.parse(data);
@@ -538,7 +550,7 @@ fastify.register(async (app) => {
         default:
           break;
       }
-    });
+    };
 
     ws.on("close", () => {
       console.log(`[relay] closed ${session?.callSid ?? ""}`);

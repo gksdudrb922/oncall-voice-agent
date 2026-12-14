@@ -153,6 +153,13 @@ const TOOLS = [
   },
 ];
 
+// Things that take effect immediately; if the caller talks over the confirmation, they are told on the next turn.
+const DONE_SAYS = {
+  acknowledge_incident: "acknowledged the incident",
+  post_status_update: "posted the status update",
+  escalate: "contacted the person they asked for",
+};
+
 const YES = /\b(yes|yeah|yep|yup|confirm|confirmed|do it|go ahead|go for it|proceed|affirmative|correct|please do|sure|absolutely)\b/i;
 // "Wait" and "hold on" are deliberately absent: a question keeps the action pending rather than cancelling it.
 const NO = /\b(no|nope|cancel|don't|do not|stop|negative|abort|never mind|not yet)\b/i;
@@ -283,6 +290,7 @@ export class CallSession {
 
   #onSilence() {
     if (this.closed || this.ending) return;
+    if (this.turn && !this.turn.done) return; // a reply is on its way; its end re-arms this timer
     if (this.followUp && this.turn?.done) {
       // The caller is waiting on an action they approved: check on it and tell them, unprompted.
       const service = this.followUp;
@@ -338,7 +346,7 @@ export class CallSession {
       return;
     }
     const p = this.pending;
-    if (p && p.turn === turn && !compact(heard).includes(compact(p.readBack.slice(0, -1)))) {
+    if (p?.readBack && p.turn === turn && !compact(heard).includes(compact(p.readBack.slice(0, -1)))) {
       p.heard = false; // the read-back was cut off, so nothing said next can count as consent to it
     }
     if (!turn.done) {
@@ -544,6 +552,7 @@ export class CallSession {
         const results = await Promise.all(
           toolUses.map(async (t) => {
             const output = await this.#runTool(t.name, t.input || {});
+            if (DONE_SAYS[t.name] && !output?.error) (turn.did ||= []).push(DONE_SAYS[t.name]);
             this.emit({ type: "tool", name: t.name, input: t.input, output });
             return { type: "tool_result", tool_use_id: t.id, content: JSON.stringify(output), is_error: Boolean(output?.error) };
           }),
@@ -553,7 +562,7 @@ export class CallSession {
         // The confirmation wording comes from code, not the model: same words every time, and no second model round trip.
         if (this.pending && toolUses.some((t) => t.name === "request_action")) {
           const p = this.pending;
-          Object.assign(p, { readBack: readBackOf(p.description), heard: true, repeat: false, turn });
+          Object.assign(p, { heard: true, repeat: false, turn });
           const before = turn.spoken.length;
           this.#say(turn, `${turn.spoken && !/\s$/.test(turn.spoken) ? " " : ""}${p.readBack} ${ASK_YES_NO}`);
           this.#flush(turn);
@@ -591,6 +600,10 @@ export class CallSession {
   #recordInterrupted(turn) {
     this.speak("", true);
     const heard = turn.interruptedAt ?? "";
+    // Something was done in this turn, but the caller cut in before hearing so. They must still be told.
+    if (turn.did?.length && heard.length < 12) {
+      this.notes.push(`In the reply the caller just cut off, you ${turn.did.join(" and ")}, and that is done, but the caller has not heard it. Begin your next reply by confirming it in a few words, then answer what they said.`);
+    }
     this.emit({ type: "agent", text: heard, interrupted: true });
     if (this.history.at(-1)?.role !== "user") return; // nothing dangling
     if (heard) {
@@ -641,7 +654,9 @@ export class CallSession {
         const prepared = await def.prepare(this.world, input);
         if (prepared.error) return prepared;
         const { description } = prepared;
-        this.pending = { action: input.action, args: input, description, turnsLeft: 2 };
+        // The read-back wording exists from the moment the action is registered, even if this turn is cut
+        // off before it is spoken; until it has been played in full, nothing counts as consent.
+        this.pending = { action: input.action, args: input, description, turnsLeft: 2, readBack: readBackOf(description), heard: false, turn: null };
         this.emit({ type: "action_pending", description });
         return {
           status: "awaiting_caller_confirmation",
