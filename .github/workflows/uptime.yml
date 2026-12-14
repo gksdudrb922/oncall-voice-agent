@@ -1,0 +1,22 @@
+# Outside check that the hosted agent and its target environment are up. A failed run emails the repository owner.
+name: uptime
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Agent and target answer
+        run: |
+          for attempt in 1 2 3; do
+            body=$(curl -fsS -m 20 https://oncall-voice-agent.fly.dev/health || true)
+            echo "attempt $attempt: $body"
+            if echo "$body" | grep -q '"ok":true' && echo "$body" | grep -q '"target":true'; then exit 0; fi
+            sleep 20
+          done
+          echo "::error::The agent or its target environment is not answering."
+          exit 1
