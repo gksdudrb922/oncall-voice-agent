@@ -160,6 +160,11 @@ const DONE_SAYS = {
   escalate: "contacted the person they asked for",
 };
 
+// With thinking off, the model occasionally starts a reply by describing the caller ("The caller is done...")
+// instead of talking to them. Such a reply is never spoken; the model is asked again.
+const NARRATION = /^(the (caller|user|engineer)\b|caller\b|i (should|need to|will now)\b|let me think|they (want|are|said|asked|seem)\b)/i;
+const ENOUGH_TO_JUDGE = /^\S+\s+\S+[\s.,!?]/;
+
 const YES = /\b(yes|yeah|yep|yup|confirm|confirmed|do it|go ahead|go for it|proceed|affirmative|correct|please do|sure|absolutely)\b/i;
 // "Wait" and "hold on" are deliberately absent: a question keeps the action pending rather than cancelling it.
 const NO = /\b(no|nope|cancel|don't|do not|stop|negative|abort|never mind|not yet)\b/i;
@@ -527,14 +532,41 @@ export class CallSession {
           { signal },
         );
         let segment = "";
-        stream.on("text", (delta) => {
+        let opening = ""; // the first couple of words, held back until they can be judged
+        let judged = false;
+        let narrating = false;
+        const release = (text) => {
           // Separate speech that continues after a tool call from what came before it.
           if (!segment && turn.spoken && !/\s$/.test(turn.spoken)) this.#say(turn, " ");
-          segment += delta;
-          this.#say(turn, delta);
+          segment += text;
+          this.#say(turn, text);
+        };
+        stream.on("text", (delta) => {
+          if (narrating) return;
+          if (judged) return release(delta);
+          opening += delta;
+          if (!ENOUGH_TO_JUDGE.test(opening) && opening.length < 16) return;
+          judged = true;
+          if (NARRATION.test(opening.trim())) narrating = true;
+          else release(opening);
         });
         const message = await stream.finalMessage();
+        if (!judged && opening) {
+          if (NARRATION.test(opening.trim())) narrating = true;
+          else release(opening);
+        }
         this.#flush(turn);
+        if (narrating && !signal.aborted && !message.content.some((b) => b.type === "tool_use")) {
+          console.warn(`[agent] unspoken narration: "${opening.slice(0, 60)}"`);
+          const last = this.history.at(-1);
+          if (!turn.reasked && last?.role === "user" && Array.isArray(last.content)) {
+            turn.reasked = true;
+            last.content.push(note("Your reply began by describing the caller rather than speaking to them, so none of it was spoken. Reply again, addressed directly to the caller."));
+            continue;
+          }
+          release("Sorry, could you say that again?");
+          this.#flush(turn);
+        }
 
         if (message.stop_reason === "refusal") {
           this.#say(turn, "Sorry, I can't help with that one. What else do you need on the incident?");

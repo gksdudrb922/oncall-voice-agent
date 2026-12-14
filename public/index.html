@@ -473,6 +473,12 @@ $("pageBtn").addEventListener("click", async () => {
     setStatus(err.message, "err");
   }
 });
+// The selected incident also applies to calls made to the phone number, for the next half hour.
+$("scenario").addEventListener("change", async () => {
+  const res = await fetch("/api/scenario", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: $("code").value.trim(), scenario: $("scenario").value }) }).catch(() => null);
+  if (res?.ok) setStatus(`Calls to the phone number now get: ${$("scenario").selectedOptions[0].textContent.toLowerCase()} (for 30 minutes).`, "");
+  else if (res?.status === 401) setStatus("Enter the access code first, then pick the incident again.", "err");
+});
 $("code").addEventListener("keydown", (e) => { if (e.key === "Enter" && !call) startCall(); });
 
 if (watchPhone) {

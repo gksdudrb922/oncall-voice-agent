@@ -128,6 +128,17 @@ function publish(channel, event) {
 // ---- Environments: every call works in its own leased environment of the target system (see target/). ----
 const staged = new Map(); // CallSid or viewId -> entry
 const SCENARIOS = ["leak", "gateway"];
+// Which incident calls to the phone number get. Empty means one at random. Set from the page; reverts after a while.
+let phoneScenario = "";
+let phoneScenarioTimer = null;
+fastify.post("/api/scenario", async (req, reply) => {
+  if (!ACCESS_CODE || !codeOk(req.body?.code)) return reply.code(401).send({ error: "Wrong access code." });
+  phoneScenario = SCENARIOS.includes(req.body?.scenario) ? req.body.scenario : "";
+  clearTimeout(phoneScenarioTimer);
+  phoneScenarioTimer = setTimeout(() => (phoneScenario = ""), 30 * 60_000);
+  console.log(`[env] phone calls now get scenario: ${phoneScenario || "random"}`);
+  return { scenario: phoneScenario };
+});
 async function stage(key, channel, scenario) {
   const holder = `call-${key.slice(-10)}`;
   const lease = await ops.lease(holder, { minutes: Math.ceil(MAX_CALL_SECONDS / 60) + 3, scenario: SCENARIOS.includes(scenario) ? scenario : undefined });
@@ -384,7 +395,7 @@ fastify.post("/twiml", async (req, reply) => {
     // the faulty release starts rolling out as the call connects.
     let entry = staged.get(viewId);
     if (!entry) {
-      entry = await stage(callSid, viewId, opt("scenario"));
+      entry = await stage(callSid, viewId, opt("scenario") || (viewId === PHONE_CHANNEL ? phoneScenario : ""));
       if (!entry.error) publish(viewId, { type: "staged", text: "Call connected. Faulty release deployed to checkout-api; the agent will announce the alert when it fires.", state: entry.state });
     }
     if (entry.error) {
