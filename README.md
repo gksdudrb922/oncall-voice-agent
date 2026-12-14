@@ -136,6 +136,7 @@ npm install
 cp .env.example .env    # then fill it in
 npm run chat            # talk to the agent in text, no Twilio needed
 npm start               # the voice server on :8080
+npm run fuzz -- 8       # 8 conversations with random interruptions; fails if anything unsafe happens
 ```
 
 Without `OPS_URL`, the server starts the target environment inside its own process, so one command runs everything. To run the target separately, as the hosted version does: `cd target && npm start`, then set `OPS_URL=http://localhost:8090`.
@@ -182,6 +183,7 @@ Deployment: two Fly.io apps. `fly.toml` and the `Dockerfile` run the agent serve
 | `public/index.html` | Call page and live dashboard |
 | `public/stt.html` | Speech recognition comparison page |
 | `scripts/chat.js` | Text console for the same agent |
+| `scripts/fuzz.js` | Interruption fuzz test: random cut-ins against the real model and target, checking that no call throws, nothing but speech is spoken, and no action runs without a heard read-back and a clear yes |
 
 ## Speech recognizer comparison
 
