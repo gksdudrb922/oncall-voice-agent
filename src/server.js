@@ -168,7 +168,11 @@ function unstage(entry) {
   ops.release(entry.env, entry.holder).then(() => console.log(`[env] ${entry.env} released by ${entry.holder}`));
 }
 
-fastify.get("/health", async () => ({ ok: true }));
+// Liveness for the platform, plus whether the target environment answers, for the outside uptime check.
+fastify.get("/health", async () => {
+  const target = await ops.health();
+  return { ok: true, target: target.ok === true, calls: active.size };
+});
 
 fastify.get("/", async (_req, reply) => {
   reply.type("text/html").send(await readFile(`${root}public/index.html`));
